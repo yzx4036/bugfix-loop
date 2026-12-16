@@ -4,6 +4,9 @@ Runs on the zero-dependency minigraph engine with the deterministic
 ``MockLLM``: no network, no pytest, no langgraph needed.
 
     PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+``python3`` is the POSIX spelling: on Windows use ``python``.  Subprocess test
+commands inside the suite use ``sys.executable`` instead of either name.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import json
 import math
 import multiprocessing
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -44,6 +48,12 @@ from bugfix_loop.runner import (  # noqa: E402
     validate_thread_id,
 )
 from bugfix_loop.runtime import HAS_LANGGRAPH  # noqa: E402
+
+#: The system ``patch`` backs verify/apply on non-git trees; tests that reach
+#: it skip where it is unavailable (e.g. the windows-latest CI runner).
+requires_patch = unittest.skipUnless(
+    shutil.which("patch"), "system 'patch' command not available"
+)
 
 COMPUTE_PY = '''"""Score helper with an off-by-one defect."""
 
@@ -155,7 +165,7 @@ def _lock_is_held(lock_path) -> bool:
     """Probe an advisory lock from a second fd (separate fds conflict)."""
     fd = os.open(lock_path, os.O_RDWR)
     try:
-        if os.name == "nt":  # pragma: no cover - Windows branch is unverified
+        if os.name == "nt":  # Windows branch: exercised by the windows-latest CI job
             import msvcrt
 
             os.lseek(fd, 0, os.SEEK_SET)
@@ -311,7 +321,7 @@ class BugFixLoopTests(unittest.TestCase):
                 "    return records[0] + len(records[1:])\n"
                 "IndexError: list index out of range"
             ),
-            "test_cmd": "python3 -m unittest discover -s tests -q",
+            "test_cmd": f'"{sys.executable}" -m unittest discover -s tests -q',
             "max_attempts": 3,
             "allow_write": False,
         }
@@ -325,18 +335,21 @@ class BugFixLoopTests(unittest.TestCase):
 
     # -- tests ---------------------------------------------------------
 
+    @requires_patch
     def test_run_stops_at_gate(self):
         result = run_task(self.write_task(), home=self.home, llm=self.llm)
         self.assertEqual(result["status"], "awaiting_approval")
         state_file = self.home / ".bugfix-loop" / "threads" / result["thread_id"] / "state.json"
         self.assertTrue(state_file.is_file())
 
+    @requires_patch
     def test_approve_finalizes(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         self.assertEqual(first["status"], "awaiting_approval")
         result = resume(first["thread_id"], approved=True, home=self.home, llm=self.llm)
         self.assertEqual(result["status"], "done")
 
+    @requires_patch
     def test_reject_then_escalate(self):
         first = run_task(self.write_task(max_attempts=1), home=self.home, llm=self.llm)
         self.assertEqual(first["status"], "awaiting_approval")
@@ -359,12 +372,14 @@ class BugFixLoopTests(unittest.TestCase):
         result = run_task(task_file, home=self.home, llm=self.llm)
         self.assertEqual(result["status"], "failed")
 
+    @requires_patch
     def test_log_reducer_accumulates(self):
         result = run_task(self.write_task(), home=self.home, llm=self.llm)
         log = self.thread_state(result["thread_id"])["log"]
         self.assertGreater(len(log), 1)
         self.assertTrue(all(isinstance(entry, str) for entry in log))
 
+    @requires_patch
     def test_artifacts_accumulate(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         before = self.thread_state(first["thread_id"])["artifacts"]
@@ -374,6 +389,7 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertGreater(len(after), len(before))
         self.assertTrue(any(p.endswith("report.md") for p in after), after)
 
+    @requires_patch
     def test_review_fail_converges_to_escalate(self):
         class FailingReviewLLM(MockLLM):
             def complete(self, system, user, *, json_mode=False):
@@ -387,6 +403,7 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertGreaterEqual(result["attempts"], 2)
 
+    @requires_patch
     def test_resume_requires_gate(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         resume(first["thread_id"], approved=True, home=self.home, llm=self.llm)
@@ -395,6 +412,7 @@ class BugFixLoopTests(unittest.TestCase):
 
     # -- thread id / schema plumbing -----------------------------------
 
+    @requires_patch
     def test_thread_id_and_artifacts_dir_persisted(self):
         result = run_task(self.write_task(), home=self.home, llm=self.llm)
         self.assertTrue(result["thread_id"])
@@ -408,6 +426,7 @@ class BugFixLoopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_task(self.write_task(), home=self.home, thread_id="../x", llm=self.llm)
 
+    @requires_patch
     def test_existing_thread_dir_rejected(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         with self.assertRaises(ValueError):
@@ -430,7 +449,7 @@ class BugFixLoopTests(unittest.TestCase):
     def test_verify_failure_exhausts_budget(self):
         result = run_task(
             self.write_task(
-                test_cmd='python3 -c "import sys; sys.exit(1)"', max_attempts=1
+                test_cmd=f'"{sys.executable}" -c "import sys; sys.exit(1)"', max_attempts=1
             ),
             home=self.home,
             llm=self.llm,
@@ -447,10 +466,12 @@ class BugFixLoopTests(unittest.TestCase):
             any("cannot_prove_fix" in line for line in state["log"]), state["log"]
         )
 
+    @requires_patch
     def test_auto_approve_finishes(self):
         result = run_task(self.write_task(), home=self.home, auto_approve=True, llm=self.llm)
         self.assertEqual(result["status"], "done")
 
+    @requires_patch
     def test_verify_proves_red_then_green(self):
         result = run_task(
             self.write_task(), home=self.home, auto_approve=True, llm=self.llm
@@ -474,6 +495,7 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertTrue(any("cannot_prove_fix" in line for line in state["log"]))
         self.assertFalse(any("awaiting_approval" in line for line in state["log"]))
 
+    @requires_patch
     def test_apply_after_auto_approve_writes_and_reverts(self):
         from bugfix_loop import cli
 
@@ -506,6 +528,7 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertFalse(json.loads(out)["applied"])
         self.assertEqual(compute.read_text(encoding="utf-8"), original)
 
+    @requires_patch
     def test_inspect_summary(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         summary = inspect_thread(first["thread_id"], home=self.home)
@@ -514,6 +537,7 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertIsInstance(summary["log"], list)
         self.assertLessEqual(len(summary["log"]), 10)
 
+    @requires_patch
     def test_result_and_inspect_field_sets_unchanged(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         self.assertEqual(
@@ -586,6 +610,7 @@ class BugFixLoopTests(unittest.TestCase):
         expected = "msvcrt" if os.name == "nt" else "fcntl"
         self.assertEqual(runner_mod._LOCK_IMPL, expected)
 
+    @requires_patch
     def test_run_allows_thread_dir_with_only_lock_file(self):
         thread_id = "only-lock"
         lock_dir = runner_mod.thread_dir(self.home, thread_id)
@@ -597,6 +622,7 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertEqual(result["status"], "awaiting_approval")
         self.assertTrue((lock_dir / "state.json").is_file())
 
+    @requires_patch
     def test_lock_file_not_in_state_or_inspect_summary(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         thread_id = first["thread_id"]
@@ -638,6 +664,7 @@ class BugFixLoopTests(unittest.TestCase):
             proc.join(5)
         self.assertFalse(proc.is_alive())
 
+    @requires_patch
     def test_inspect_not_blocked_by_lock(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         thread_id = first["thread_id"]
@@ -682,6 +709,7 @@ class BugFixLoopTests(unittest.TestCase):
         with runner_mod.thread_lock(self.home, thread_id, timeout=5):
             pass
 
+    @requires_patch
     def test_resume_waits_for_initializing_run(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         thread_id = first["thread_id"]
@@ -735,8 +763,18 @@ class BugFixLoopTests(unittest.TestCase):
         missing = "ghost-thread"
         with self.assertRaises(FileNotFoundError):
             resume(missing, approved=True, home=self.home, llm=self.llm)
-        self.assertFalse(runner_mod.thread_dir(self.home, missing).exists())
+        leftover = runner_mod.thread_dir(self.home, missing)
+        if os.name == "nt":
+            # An open lock file cannot be unlinked on Windows: the empty
+            # thread dir may survive, but no state may ever be written to it.
+            self.assertFalse((leftover / "state.json").exists())
+        else:
+            self.assertFalse(leftover.exists())
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "Windows cannot unlink an open lock file: cleanup is a no-op there",
+    )
     def test_lock_acquisition_survives_directory_cleanup(self):
         thread_id = "cleanup-race"
         lock_path = runner_mod.thread_lock_path(self.home, thread_id)
@@ -770,6 +808,10 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertEqual(proc.exitcode, 0)
         self.assertTrue(done_path.exists())
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "Windows cannot unlink an open lock file: cleanup is a no-op there",
+    )
     def test_lock_acquisition_survives_mkdir_exists_race(self):
         thread_id = "mkdir-exists-race"
         lock_path = runner_mod.thread_lock_path(self.home, thread_id)
@@ -834,6 +876,7 @@ class BugFixLoopTests(unittest.TestCase):
 
     # -- iteration 01: concurrent rejects (real processes) --------------
 
+    @requires_patch
     def test_serial_rejects_accumulate_attempts(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         thread_id = first["thread_id"]
@@ -847,6 +890,7 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertEqual(state["attempts"], base_attempts + 2)
         self.assertEqual(_audit_reasons(state["log"]), ["r0", "r1"])
 
+    @requires_patch
     def test_concurrent_rejects_are_serialized(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
         thread_id = first["thread_id"]
@@ -969,7 +1013,7 @@ class BugFixLoopTests(unittest.TestCase):
 
         stdout = io.StringIO()
         task = self.write_task(
-            test_cmd='python3 -c "import sys; sys.exit(1)"', max_attempts=1
+            test_cmd=f'"{sys.executable}" -c "import sys; sys.exit(1)"', max_attempts=1
         )
         with mock.patch.object(runner_mod, "get_llm", return_value=MockLLM()), \
                 contextlib.redirect_stdout(stdout):
@@ -1170,6 +1214,7 @@ class BugFixLoopTests(unittest.TestCase):
     # -- cross-engine consistency --------------------------------------
 
     @unittest.skipUnless(HAS_LANGGRAPH, "langgraph not installed")
+    @requires_patch
     def test_langgraph_engine_consistency(self):
         result = run_task(self.write_task(), home=self.home, llm=self.llm)
         self.assertTrue(result["thread_id"])

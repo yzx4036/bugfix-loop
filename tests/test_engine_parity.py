@@ -13,6 +13,9 @@ module so the offline baseline grows by exactly one skip (R4/R5); every
 scenario runs as a ``subTest`` inside it.
 
     PYTHONPATH=src python3 -m unittest tests.test_engine_parity -v
+
+``python3`` is the POSIX spelling: on Windows use ``python``.  Subprocess test
+commands inside the suite use ``sys.executable`` instead of either name.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,6 +38,12 @@ from bugfix_loop import runtime  # noqa: E402
 from bugfix_loop.runner import _RESULT_FIELDS  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[1] / "src"
+
+#: The system ``patch`` backs verify on non-git trees; the scenarios below
+#: exercise verify, so they skip where it is unavailable.
+requires_patch = unittest.skipUnless(
+    shutil.which("patch"), "system 'patch' command not available"
+)
 
 ENGINES = ("minigraph", "langgraph")
 
@@ -140,7 +150,7 @@ class EngineParityTests(unittest.TestCase):
                 "    return records[0] + len(records[1:])\n"
                 "IndexError: list index out of range"
             ),
-            "test_cmd": "python3 -m unittest discover -s tests -q",
+            "test_cmd": f'"{sys.executable}" -m unittest discover -s tests -q',
             "max_attempts": 3,
             "allow_write": False,
         }
@@ -215,7 +225,7 @@ class EngineParityTests(unittest.TestCase):
 
     def scenario_verify_exhausts_budget(self, engine: str) -> dict:
         home = self.new_home(engine, "verify")
-        test_cmd = 'python3 -c "print(\'verify boom\'); import sys; sys.exit(1)"'
+        test_cmd = f'"{sys.executable}" -c "print(\'verify boom\'); import sys; sys.exit(1)"'
         result = self.cli(
             engine,
             home,
@@ -278,6 +288,7 @@ class EngineParityTests(unittest.TestCase):
     # -- the single top-level test -------------------------------------
 
     @unittest.skipUnless(runtime.HAS_LANGGRAPH, "langgraph not installed")
+    @requires_patch
     def test_engine_parity(self):
         scenarios = (
             ("gate", self.scenario_gate),

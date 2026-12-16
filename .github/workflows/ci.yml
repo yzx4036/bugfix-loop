@@ -12,17 +12,24 @@ jobs:
       fail-fast: false
       matrix:
         # requires-python = ">=3.10" (pyproject.toml): 3.10 is the floor.
-        # No Windows runner: tests hardcode `python3` as test_cmd
-        # (tests/test_bugfix_loop.py) and Windows is out of scope.
-        os: [ubuntu-latest, macos-latest]
+        # Windows runs once (3.12): the suite uses sys.executable as test_cmd,
+        # and patch-dependent tests skip where the system `patch` is missing.
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.12", "3.13"]
+        exclude:
+          - os: windows-latest
+            python-version: "3.10"
+          - os: windows-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Offline test baseline (1 + parity skips expected)
-        run: PYTHONPATH=src python3 -m unittest discover -s tests -q
+      - name: Offline test baseline (OK; skips are platform-dependent, see README)
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -q
       - name: Probe verify pipeline (diagnostic)
         if: always() && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |

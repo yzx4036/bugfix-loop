@@ -1,6 +1,9 @@
 """Iteration #03: patch parsing, isolated verification and safe apply/revert.
 
     PYTHONPATH=src python3 -m unittest tests.test_patch_apply -v
+
+``python3`` is the POSIX spelling: on Windows use ``python``.  Subprocess test
+commands inside the suite use ``sys.executable`` instead of either name.
 """
 
 from __future__ import annotations
@@ -30,6 +33,12 @@ from bugfix_loop.tools import (  # noqa: E402
     patch_real_path,
     patch_target_paths,
     repo_sandbox,
+)
+
+#: The system ``patch`` backs verify/apply on non-git trees; tests that reach
+#: it skip where it is unavailable (e.g. the windows-latest CI runner).
+requires_patch = unittest.skipUnless(
+    shutil.which("patch"), "system 'patch' command not available"
 )
 
 DEFECTIVE = """def score(records):
@@ -83,6 +92,18 @@ def _wait_for(path, timeout=20.0):
         if time.monotonic() > deadline:
             raise AssertionError(f"timed out waiting for {path}")
         time.sleep(0.01)
+
+
+def _symlink_or_skip(test, target, link, *, target_is_directory=False):
+    """Create a symlink, or skip when the platform/privileges forbid it.
+
+    Windows needs SeCreateSymbolicLinkPrivilege (or developer mode); the flag
+    is ignored on POSIX.
+    """
+    try:
+        os.symlink(target, link, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:  # e.g. WinError 1314
+        test.skipTest(f"cannot create symlinks here: {exc}")
 
 
 def _hold_lock_worker(home, thread_id, marker, hold_seconds):
@@ -179,6 +200,7 @@ class PatchParsingTests(unittest.TestCase):
             with self.subTest(path=bad), self.assertRaises(ValueError):
                 patch_real_path(bad)
 
+    @requires_patch
     def test_patch_real_path_matches_patch_p1(self):
         cases = {"./x": "x", "a/./x": "x", "a//x": "x", "a/b/x": "b/x", "other/x": "x"}
         for index, (header, expected) in enumerate(cases.items()):
@@ -303,6 +325,21 @@ class PatchParsingTests(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 
 
+class PatchAvailabilityTests(unittest.TestCase):
+    """The `patch` probe behind the fail-closed paths of verify/apply."""
+
+    def test_reason_is_none_when_patch_is_on_path(self):
+        with mock.patch("bugfix_loop.tools.shutil.which", return_value="/usr/bin/patch"):
+            self.assertIsNone(tools.patch_unavailable_reason())
+
+    def test_reason_names_platform_and_install_hint(self):
+        with mock.patch("bugfix_loop.tools.shutil.which", return_value=None):
+            reason = tools.patch_unavailable_reason()
+        self.assertIn(sys.platform, reason)
+        self.assertIn("patch", reason)
+        self.assertIn("install", reason)
+
+
 class VerifySandboxTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -321,7 +358,7 @@ class VerifySandboxTests(unittest.TestCase):
             "repo": str(self.repo),
             "patch": FIX_PATCH,
             "patch_files": ["src/compute.py"],
-            "test_cmd": "python3 -m unittest discover -s tests -q",
+            "test_cmd": f'"{sys.executable}" -m unittest discover -s tests -q',
             "attempts": 0,
             "max_attempts": 3,
         }
@@ -345,6 +382,30 @@ class VerifySandboxTests(unittest.TestCase):
                 result[rel] = ("dir",)
         return result
 
+    def test_verify_fails_closed_without_patch(self):
+        empty_bin = self.root / "empty-bin"
+        empty_bin.mkdir()
+        calls = []
+        real_run = nodes.run_cmd
+
+        def recording(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        # PATH masking (not a mock): `patch` really is unresolvable here.
+        with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}), \
+                mock.patch.object(nodes, "run_cmd", side_effect=recording):
+            result = self.verify_state()
+        self.assertFalse(result["verify_ok"])
+        self.assertEqual(result["attempts"], 1)
+        self.assertIn("cannot prove fix", result["verify_output"])
+        self.assertIn("patch", result["verify_output"])
+        self.assertTrue(any("cannot_prove_fix" in line for line in result["log"]))
+        # The pre-patch defect test ran; the patch command never did.
+        self.assertTrue(any("unittest" in cmd for cmd in calls), calls)
+        self.assertFalse(any(cmd.startswith("patch") for cmd in calls), calls)
+
+    @requires_patch
     def test_verify_red_then_green(self):
         result = self.verify_state()
         self.assertTrue(result["verify_ok"], result)
@@ -353,11 +414,13 @@ class VerifySandboxTests(unittest.TestCase):
         self.assertIn("pre-patch red", log)
         self.assertIn("post-patch green", log)
 
+    @requires_patch
     def test_verify_leaves_repo_unchanged(self):
         before = self.snapshot()
         self.verify_state()
         self.assertEqual(self.snapshot(), before)
 
+    @requires_patch
     def test_verify_leaves_git_worktree_and_index_unchanged(self):
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
         subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
@@ -390,12 +453,13 @@ class VerifySandboxTests(unittest.TestCase):
 
     def test_verify_empty_patch_skips_test_cmd(self):
         sentinel = self.root / "sentinel"
-        test_cmd = f'python3 -c "open({str(sentinel)!r}, \'w\').close()"'
+        test_cmd = f'"{sys.executable}" -c "open({str(sentinel)!r}, \'w\').close()"'
         result = self.verify_state(patch="", test_cmd=test_cmd)
         self.assertFalse(result["verify_ok"])
         self.assertEqual(result["attempts"], 1)
         self.assertFalse(sentinel.exists())
 
+    @requires_patch
     def test_verify_patch_apply_failure(self):
         bad = (
             "--- a/src/compute.py\n+++ b/src/compute.py\n@@ -1,2 +1,2 @@\n"
@@ -422,7 +486,7 @@ class VerifySandboxTests(unittest.TestCase):
     def test_verify_path_escape_rejected_before_patch(self):
         outside = self.root / "outside"
         outside.mkdir()
-        os.symlink(outside, self.repo / "link")
+        _symlink_or_skip(self, outside, self.repo / "link", target_is_directory=True)
         cases = {
             "old-end": "--- a/../../x\n+++ b/../../x\n@@ -1 +1 @@\n-a\n+b\n",
             "new-end": "--- a/src/compute.py\n+++ b/../outside.txt\n@@ -1 +1 @@\n-a\n+b\n",
@@ -442,6 +506,7 @@ class VerifySandboxTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before_repo)
         self.assertEqual(self.snapshot(self.root), before_root)
 
+    @requires_patch
     def test_verify_sandbox_cleanup(self):
         sandbox_root = self.root / "sandbox-root"
         sandbox_root.mkdir()
@@ -589,6 +654,7 @@ class ApplyTestBase(unittest.TestCase):
 
 
 class ApplyCommandTests(ApplyTestBase):
+    @requires_patch
     def test_preview_then_write(self):
         self.write("a.txt", "one\n")
         thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
@@ -638,6 +704,7 @@ class ApplyCommandTests(ApplyTestBase):
 
     # -- M1: space-containing standard Git paths ------------------------
 
+    @requires_patch
     def test_space_path_modify_roundtrip(self):
         before = {"foo bar.txt": "one\n", "keep.txt": "keep\n"}
         patch = self.git_patch(before, {"foo bar.txt": "two\n"})
@@ -696,6 +763,7 @@ class ApplyCommandTests(ApplyTestBase):
             (self.repo / "sp ace.txt").read_text(encoding="utf-8"), "two\n"
         )
 
+    @requires_patch
     def test_space_path_create_roundtrip(self):
         patch = self.git_patch({"seed.txt": "seed\n"}, {"new file.txt": "hello\n"})
         self.assertEqual(patch_target_paths(patch), ["new file.txt"])
@@ -714,6 +782,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertEqual(code, 0, err)
         self.assertFalse((self.repo / "new file.txt").exists())
 
+    @requires_patch
     def test_backend_target_guard_rejects_parser_drift(self):
         self.write("a.txt", "one\n")
         self.write("b.txt", "one\n")
@@ -743,6 +812,7 @@ class ApplyCommandTests(ApplyTestBase):
 
     # -- M2: backup integrity ------------------------------------------
 
+    @requires_patch
     def test_corrupted_backup_aborts_before_repo_write(self):
         self.write("a.txt", "one\n")
         thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
@@ -768,6 +838,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertFalse(state.get("applied"))
         self.assertNotIn("backup_dir", state)
 
+    @requires_patch
     def test_corrupted_backup_blocks_rollback_restore(self):
         self.write("a.txt", "one\n")
         self.write("b.txt", "one\n")
@@ -808,6 +879,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertEqual((self.repo / "b.txt").read_text(encoding="utf-8"), "two\n")
         self.assertFalse(self.state(thread).get("applied"))
 
+    @requires_patch
     def test_corrupted_backup_blocks_revert(self):
         self.write("a.txt", "one\n")
         self.write("b.txt", "one\n")
@@ -864,6 +936,7 @@ class ApplyCommandTests(ApplyTestBase):
         }
         self.assertEqual(current, expected_files, "restore temp file leaked or user file lost")
 
+    @requires_patch
     def test_restore_temp_file_unique_on_revert(self):
         self.write("a.txt", "one\n")
         thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
@@ -886,6 +959,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "one\n")
         self.assert_user_restore_files_intact(placed, expected)
 
+    @requires_patch
     def test_restore_temp_file_unique_on_rollback(self):
         self.write("a.txt", "one\n")
         thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
@@ -913,6 +987,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assert_user_restore_files_intact(placed, expected)
         self.assertFalse(self.state(thread).get("applied"))
 
+    @requires_patch
     def test_restore_temp_file_unique_on_restore_error(self):
         self.write("a.txt", "one\n")
         thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
@@ -938,6 +1013,7 @@ class ApplyCommandTests(ApplyTestBase):
 
     # -- N5: backup_dir containment ------------------------------------
 
+    @requires_patch
     def test_revert_rejects_backup_dir_outside_thread_root(self):
         self.write("a.txt", "one\n")
         thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
@@ -977,6 +1053,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertFalse((self.root / "outside.txt").exists())
         self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "one\n")
 
+    @requires_patch
     def test_create_then_revert_removes_file_and_dirs(self):
         patch = CREATE_644.replace("b/new.txt", "b/made/deep/new.txt")
         thread = self.make_thread(patch=patch, patch_files=["made/deep/new.txt"])
@@ -997,6 +1074,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertFalse((self.repo / "made").exists())
         self.assertFalse(self.state(thread)["applied"])
 
+    @requires_patch
     def test_apply_then_revert_restores_sha_and_mode(self):
         self.write("a.txt", "one\n", mode=0o750)
         original_sha, original_mode = self.sha("a.txt"), self.mode("a.txt")
@@ -1012,6 +1090,8 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertEqual(self.sha("a.txt"), original_sha)
         self.assertEqual(self.mode("a.txt"), original_mode)
 
+    @requires_patch
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits are not stored on Windows")
     def test_create_mode_ignores_umask(self):
         for backend in ("plain", "git"):
             with self.subTest(backend=backend):
@@ -1047,6 +1127,7 @@ class ApplyCommandTests(ApplyTestBase):
                 self.assertFalse((self.repo / "new.txt").exists())
                 self.assertFalse((self.repo / "bin/tool.sh").exists())
 
+    @requires_patch
     def test_partial_failure_rolls_back(self):
         self.write("a.txt", "one\n", mode=0o750)
         original_sha, original_mode = self.sha("a.txt"), self.mode("a.txt")
@@ -1075,6 +1156,7 @@ class ApplyCommandTests(ApplyTestBase):
         backups = list((runner_mod.thread_dir(self.home, thread) / "backup").glob("*/manifest.json"))
         self.assertEqual(len(backups), 1)
 
+    @requires_patch
     def test_duplicate_apply_fails_without_state_change(self):
         self.write("a.txt", "one\n")
         thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
@@ -1087,6 +1169,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertEqual(state_file.read_bytes(), before)
         self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "two\n")
 
+    @requires_patch
     def test_write_requires_allow_write(self):
         self.write("a.txt", "one\n")
         thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"], allow_write=False)
@@ -1097,6 +1180,31 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertEqual(code, 1)
         self.assertIn("allow_write", err)
         self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "one\n")
+
+    def test_apply_fails_closed_without_patch(self):
+        self.write("a.txt", "one\n")
+        thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
+        empty_bin = self.root / "empty-bin"
+        empty_bin.mkdir()
+        # PATH masking (not a mock): `patch` really is unresolvable here.
+        with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}):
+            code, _, err = self.run_cli("apply", thread)
+        self.assertEqual(code, 1)
+        self.assertIn("patch", err)
+        self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "one\n")
+        self.assertFalse(self.state(thread).get("applied"))
+
+    def test_apply_git_backend_does_not_require_patch(self):
+        self.write("a.txt", "one\n")
+        self.git_commit_all()
+        thread = self.make_thread(patch=MODIFY_A, patch_files=["a.txt"])
+        with mock.patch.object(
+            runner_mod, "patch_unavailable_reason", return_value="no patch (test)"
+        ):
+            code, out, err = self.run_cli("apply", thread, "--write")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["applied"])
+        self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "two\n")
 
     def test_requires_done_status(self):
         self.write("a.txt", "one\n")
@@ -1137,6 +1245,7 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertEqual(code, 1)
         self.assertIn("timed out", err)
 
+    @requires_patch
     def test_concurrent_applies_are_serialized(self):
         self.write("a.txt", "one\n")
         patch_b = MODIFY_A.replace("+two", "+three")
@@ -1227,7 +1336,7 @@ class ApplyCommandTests(ApplyTestBase):
 
     def test_reject_target_or_parent_symlink_inside_repo(self):
         self.write("real.txt", "one\n")
-        os.symlink(self.repo / "real.txt", self.repo / "link")
+        _symlink_or_skip(self, self.repo / "real.txt", self.repo / "link")
         cases = {
             "target": ("link", "--- a/link\n+++ b/link\n@@ -1 +1 @@\n-one\n+two\n"),
             "parent": ("link/x", "--- a/link/x\n+++ b/link/x\n@@ -1 +1 @@\n-one\n+two\n"),

@@ -29,6 +29,7 @@ from .tools import (
     check_rel_path,
     parse_patch,
     patch_real_path,
+    patch_unavailable_reason,
     repo_sandbox,
     run_cmd,
     safe_repo_path,
@@ -112,7 +113,7 @@ def thread_lock_path(home: str | Path, thread_id: str) -> Path:
 # ``<thread_dir>/.lock``: released automatically when the process dies, so a
 # crashed holder never leaves a stale lock behind.
 
-if os.name == "nt":  # pragma: no cover - Windows branch, not exercised in CI
+if os.name == "nt":  # Windows branch: exercised by the windows-latest CI job
     import msvcrt
 
     _LOCK_IMPL = "msvcrt"
@@ -970,7 +971,11 @@ def _apply_locked(
         safe_repo_path(str(repo), rel)
         _assert_no_symlink(repo, rel)
 
-    check_cmd, real_cmd, _is_git = _patch_commands(repo)
+    check_cmd, real_cmd, is_git = _patch_commands(repo)
+    if not is_git:
+        patch_problem = patch_unavailable_reason()
+        if patch_problem:
+            raise ValueError(f"cannot apply patch: {patch_problem}")
     code, output = _run_patch_cmd(check_cmd, repo, patch)
     if code != 0:
         raise ValueError(f"patch does not apply cleanly (dry run failed):\n{output}")

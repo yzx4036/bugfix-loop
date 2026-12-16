@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -59,6 +60,41 @@ def run_cmd(
         return 124, f"timeout after {timeout}s: {cmd}"
     except OSError as exc:
         return 127, f"failed to run {cmd!r}: {exc}"
+
+
+def find_patch() -> str | None:
+    """Path of the system ``patch`` executable, or ``None`` when unavailable."""
+    return shutil.which("patch")
+
+
+def patch_unavailable_reason() -> str | None:
+    """``None`` when ``patch`` is on PATH, else a platform-aware failure hint.
+
+    ``verify`` (and ``apply`` on non-git repositories) shells out to the
+    system ``patch``.  Without it the run must fail closed with an explicit
+    message instead of a generic shell error code (or, worse, a green result).
+    """
+    if find_patch():
+        return None
+    if sys.platform == "win32":
+        hint = (
+            "install it first: Git for Windows ships patch (add its usr/bin "
+            "to PATH) or install GNU patch (GnuWin32/MSYS2) and add it to PATH"
+        )
+    elif sys.platform == "darwin":
+        hint = (
+            "install it first: 'xcode-select --install' "
+            "(Apple ships patch with the Command Line Tools)"
+        )
+    else:
+        hint = (
+            "install it first with your package manager "
+            "(e.g. 'apt install patch' or 'dnf install patch')"
+        )
+    return (
+        f"the system 'patch' command was not found on PATH "
+        f"(platform: {sys.platform}); {hint}"
+    )
 
 
 def safe_repo_path(root: str, rel: str) -> Path:

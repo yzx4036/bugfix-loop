@@ -18,6 +18,7 @@ from .tools import (
     extract_keywords,
     grep_repo,
     patch_target_paths,
+    patch_unavailable_reason,
     read_text,
     repo_sandbox,
     run_cmd,
@@ -251,6 +252,20 @@ def verify(state: BugFixState) -> dict:
                     "log": ["verify: cannot_prove_fix (defect test is green before the patch)"],
                 }
             pre_code, pre_output = code, output
+
+            patch_problem = patch_unavailable_reason()
+            if patch_problem:
+                # Applying the patch is the only proof of the fix: without the
+                # system `patch` this is an explicit failure, never a green.
+                return {
+                    "verify_ok": False,
+                    "verify_output": f"{pre_output}\ncannot prove fix: {patch_problem}",
+                    "attempts": attempts + 1,
+                    "log": [
+                        f"verify: pre-patch red (exit={pre_code})",
+                        "verify: cannot_prove_fix (patch unavailable)",
+                    ],
+                }
 
             code, apply_output = run_cmd(
                 "patch -p1 --batch --forward", cwd=sandbox_str, input_text=patch

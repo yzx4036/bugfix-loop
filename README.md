@@ -37,6 +37,21 @@ BUGFIX_ENGINE=langgraph bugfix-loop engine    # 强制 LangGraph（未安装则�
 
 `BUGFIX_ENGINE` 只接受 `minigraph` / `langgraph`；未设置时保持自动选择（装了 LangGraph 用 LangGraph，否则降级 minigraph）。非法值或强制未安装的引擎都会以退出码 1 报错，原因写 stderr。
 
+## 平台支持
+
+| 平台 | CI | 锁实现 |
+|------|----|--------|
+| Linux | `ubuntu-latest`，Python 3.10 / 3.12 / 3.13 | `fcntl.flock` |
+| macOS | `macos-latest`，Python 3.10 / 3.12 / 3.13 | `fcntl.flock` |
+| Windows | `windows-latest`，Python 3.12 | `msvcrt.locking` |
+
+Windows 前提与已知限制：
+
+- `verify` 与非 git 仓库上的 `apply` 需要系统 `patch`（Git for Windows 的 `usr/bin` 自带，或安装 GNU patch 并加入 `PATH`）。找不到时两者**明确失败**（错误信息含平台与安装提示），不会静默通过；依赖 `patch` 的测试会自动 skip，因此 Windows 上的 skipped 数可能更多。
+- 文档示例命令写作 `python3`；Windows 上用 `python`。测试内部的子进程命令统一用 `sys.executable`。
+- 被进程持有的锁文件在 Windows 上无法删除，空线程目录的清理是 best-effort，可能留下只含 `.lock` 的目录。
+- POSIX 权限位在 Windows 上不生效（`chmod` 只映射只读位）：带 `new file mode` 的补丁在 `apply --write` 时的 mode 校验无法通过，会回滚并报错。
+
 ## 三锻集成契约
 
 CLI 命令（全局 `--home DIR` 指定状态根目录，默认当前目录，需写在子命令之前）：
@@ -69,7 +84,7 @@ review_verdict, patch_files, report, artifacts
 <home>/.bugfix-loop/locks/repo-<sha256(repo)[:16]>.lock          # 仓库级 apply/revert 锁
 ```
 
-已知限制：并发 `resume` / `run` 同一线程由线程锁（`<thread_dir>/.lock`）串行化；等锁超时见 `BUGFIX_THREAD_LOCK_TIMEOUT`（默认 10 秒，超时按运行错误退出码 1）。`inspect` 是纯读，不参与加锁。跨机器共享目录（NFS 等）上的锁语义不做保证。Windows 的 `msvcrt` 锁分支已实现，但**未在 CI 验证**（CI 矩阵只跑 ubuntu/macos）。
+已知限制：并发 `resume` / `run` 同一线程由线程锁（`<thread_dir>/.lock`）串行化；等锁超时见 `BUGFIX_THREAD_LOCK_TIMEOUT`（默认 10 秒，超时按运行错误退出码 1）。`inspect` 是纯读，不参与加锁。跨机器共享目录（NFS 等）上的锁语义不做保证。Windows 的 `msvcrt` 锁分支由 `windows-latest` CI 真跑（Python 3.12）；被持有的锁文件在 Windows 上无法删除，空线程目录清理是 best-effort。
 
 ## LLM 配置
 
@@ -96,4 +111,4 @@ review_verdict, patch_files, report, artifacts
 - `verify` 在一次性隔离副本里验证：先要求缺陷测试为红，应用补丁后要求测试为绿（无 `test_cmd` 或补丁前已绿 → `cannot_prove_fix`，不进人工门禁）。原仓库及 git 工作树/索引在验证前后不变。
 - 补丁**不会自动改仓库**：`apply` 只接受 `status=done` 且已批准的线程；`--write` 还需 `allow_write=true`，并在写前备份、可 `--revert` 回滚。路径逃逸、目标/父级 symlink、delete/rename/copy、mode 变更、symlink/submodule/binary 补丁一律拒绝。
 - `repo` 内的文件读取经过 `safe_repo_path` 约束，拒绝 `../` 逃逸。
-- 外部前提：`verify` 与 `apply` 需要系统 `patch`（本机实证为 Apple patch 2.0；所用参数需在 CI 平台验证）；git 工作树上的 `apply` 优先用 `git`。二者都不随包安装。
+- 外部前提：`verify` 与（非 git 工作树上的）`apply` 需要系统 `patch`（本机实证为 Apple patch 2.0）；git 工作树上的 `apply` 优先用 `git`。二者都不随包安装。`patch` 缺失时 verify/apply 会**明确失败**（错误信息含平台与安装提示），不会静默通过；Windows 上的获取方式见「平台支持」。
