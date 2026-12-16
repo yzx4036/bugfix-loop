@@ -136,3 +136,11 @@
 
 - **M2b 的 dry-run revert**：备份预检放在 dry-run 返回之前，因此 `runner.apply(..., dry_run=True, revert=True)` 也会因坏备份失败（预览不谎报可恢复）。
 - **R1 的临时文件前缀**：保留 `.<target>.bugfix-restore-` 前缀便于识别，随机后缀由 `mkstemp` 排他生成；测试用「操作前后全量文件集合相等」证明无残留，而不是只匹配前缀。
+
+## O1（编排层直改）：CI 平台回归 —— MockLLM 补丁 hunk 头错误
+
+- **现象**：GitHub CI 上 ubuntu 矩阵 3 个 job 与 parity job 全红，断言均为 `'failed' != 'awaiting_approval'` / `'failed' != 'done'`；macOS 矩阵绿。
+- **根因**：`src/bugfix_loop/llm.py` 的 `MockLLM` fix 补丁 hunk 头写 `@@ -1,3 +1,5 @@`，但实际上下文位于 `COMPUTE_PY` 第 4-5 行且只声明了 2 行旧内容。Apple patch 2.0 宽容通过（静默 offset），GNU patch 严格拒绝 → verify 失败 → 全链路 `failed`。
+- **修法**：hunk 头改为精确的 `@@ -4,2 +4,4 @@`；`.github/workflows/ci.yml` 增加 probe 诊断步骤（ubuntu/3.12，`always()`），打印 `patch --version` 与一次最小 `run_task` 的 log/verify_output，防同类回归。
+- **证据**：修复前 CI run 49776646346 红；修复后 CI run 49777954875 **全部 8 个 job 绿**（test×6、package、parity）。本地 `112 tests OK (skipped=2)`。
+- **残余**：此前在本地装了 langgraph 的环境里观察到 8 次全量中的 1 次偶发 failure（未捕获名字，之后 7 次复跑全绿）；CI 多轮全绿后仍登记为观察项。
