@@ -281,7 +281,7 @@ class MockLLM(LLM):
             "```diff\n"
             "--- a/src/compute.py\n"
             "+++ b/src/compute.py\n"
-            "@@ -1,3 +1,5 @@\n"
+            "@@ -4,2 +4,4 @@\n"
             " def score(records):\n"
             "+    if not records:\n"
             "+        return 0\n"

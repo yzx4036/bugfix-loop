@@ -23,6 +23,38 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Offline test baseline (1 + parity skips expected)
         run: PYTHONPATH=src python3 -m unittest discover -s tests -q
+      - name: Probe verify pipeline (diagnostic)
+        if: always() && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          patch --version | head -1 || echo "NO PATCH BINARY"
+          PYTHONPATH=src python3 - <<'PY'
+          import json, tempfile
+          from pathlib import Path
+          from bugfix_loop.runner import run_task
+          from bugfix_loop.llm import MockLLM
+
+          tmp = Path(tempfile.mkdtemp())
+          repo = tmp / "repo"
+          (repo / "src").mkdir(parents=True)
+          (repo / "tests").mkdir()
+          (repo / "src" / "compute.py").write_text(
+              "def score(records):\n    return records[0] + len(records[1:])\n", encoding="utf-8")
+          (repo / "tests" / "test_compute.py").write_text(
+              "import unittest\n\nfrom src.compute import score\n\n\n"
+              "class T(unittest.TestCase):\n"
+              "    def test_empty(self):\n"
+              "        self.assertEqual(score([]), 0)\n", encoding="utf-8")
+          task = tmp / "task.json"
+          task.write_text(json.dumps({
+              "task_id": "probe", "repo": str(repo), "bug": "IndexError",
+              "test_cmd": "python3 -m unittest discover -s tests -q",
+          }), encoding="utf-8")
+          r = run_task(task, home=tmp, llm=MockLLM())
+          print("PROBE RESULT:", r["status"])
+          state = json.loads((tmp / ".bugfix-loop" / "threads" / r["thread_id"] / "state.json").read_text(encoding="utf-8"))
+          print("PROBE LOG:", state.get("log"))
+          print("PROBE VERIFY_OUT:", (state.get("verify_output") or "")[-3000:])
+          PY
 
   package:
     name: package (wheel installs cleanly)
