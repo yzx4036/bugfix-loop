@@ -1,0 +1,303 @@
+"""Graph nodes for the bugfix loop.
+
+Every node has the signature ``(state) -> dict`` and returns only the state
+delta it produced.  Nodes never raise for expected failures; they record the
+error in ``log`` so the graph can route on state instead of exceptions.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from .llm import LLM
+from .state import BugFixState
+from .tools import (
+    extract_keywords,
+    grep_repo,
+    read_text,
+    run_cmd,
+    safe_repo_path,
+)
+
+DEFAULT_MAX_ATTEMPTS = 3
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+def _parse_json(text: str) -> dict:
+    """Best-effort JSON extraction from an LLM response."""
+    text = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    if fenced:
+        text = fenced.group(1)
+    else:
+        brace = re.search(r"\{.*\}", text, re.S)
+        if brace:
+            text = brace.group(0)
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _parse_fence(text: str, lang: str) -> str:
+    match = re.search(rf"```(?:{lang})?\s*\n(.*?)```", text, re.S)
+    return match.group(1).strip() if match else ""
+
+
+def _write_artifact(state: BugFixState, name: str, content: str) -> str | None:
+    out_dir = state.get("artifacts_dir")
+    if not out_dir:
+        return None
+    path = Path(out_dir) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return str(path)
+
+
+# --------------------------------------------------------------------------- #
+# nodes
+# --------------------------------------------------------------------------- #
+
+def entry(state: BugFixState) -> dict:
+    phase = state.get("phase") or "fix"
+    return {"phase": phase, "log": [f"entry: phase={phase}"]}
+
+
+def route_entry(state: BugFixState) -> str:
+    return state.get("phase") or "fix"
+
+
+def intake(state: BugFixState) -> dict:
+    problems = []
+    if not state.get("bug"):
+        problems.append("missing 'bug' description")
+    if not state.get("repo"):
+        problems.append("missing 'repo' path")
+    if problems:
+        return {"status": "failed", "log": [f"intake: {'; '.join(problems)}"]}
+    repo = str(Path(state["repo"]).expanduser())
+    return {
+        "repo": repo,
+        "attempts": state.get("attempts", 0),
+        "max_attempts": state.get("max_attempts") or DEFAULT_MAX_ATTEMPTS,
+        "status": "running",
+        "log": [f"intake: task={state.get('task_id', '?')} repo={repo}"],
+    }
+
+
+def classify(state: BugFixState) -> dict:
+    llm: LLM = state["_llm"]  # type: ignore[typeddict-item]
+    system = (
+        "[classify] You triage game-client bug reports. "
+        "Reply with JSON: {\"category\": one of [engine-crash, logic, asset, perf, build], "
+        "\"severity\": one of [low, medium, high], \"suspects\": [files], \"summary\": str}"
+    )
+    user = f"Bug: {state.get('bug')}\nLogs:\n{state.get('logs', '')[:4000]}"
+    data = _parse_json(llm.complete(system, user, json_mode=True))
+    return {
+        "category": data.get("category", "logic"),
+        "severity": data.get("severity", "medium"),
+        "suspects": list(data.get("suspects", [])),
+        "hypothesis": data.get("summary", ""),
+        "log": [f"classify: {data.get('category', 'logic')}/{data.get('severity', 'medium')}"],
+    }
+
+
+def locate(state: BugFixState) -> dict:
+    llm: LLM = state["_llm"]  # type: ignore[typeddict-item]
+    repo = state.get("repo", ".")
+    keywords = extract_keywords(state.get("bug", "") + " " + state.get("logs", ""))
+    hits: list[dict] = []
+    for kw in keywords:
+        hits.extend(grep_repo(repo, kw, limit=10))
+        if len(hits) >= 30:
+            break
+    evidence_lines = [f"{h['file']}:{h['line']}: {h['text']}" for h in hits[:30]]
+    snippets = []
+    for rel in dict.fromkeys(h["file"] for h in hits[:5]):
+        try:
+            path = safe_repo_path(repo, rel)
+        except ValueError:
+            continue
+        snippets.append(f"--- {rel} ---\n{read_text(path, 4000)[:4000]}")
+    system = (
+        "[locate] You localise bugs in a repository. "
+        "Reply with JSON: {\"hypothesis\": str, \"suspects\": [relative file paths], \"evidence\": [str]}"
+    )
+    user = (
+        f"Bug: {state.get('bug')}\nLogs: {state.get('logs', '')[:2000]}\n"
+        f"Grep hits:\n" + "\n".join(evidence_lines[:30]) +
+        "\n\nFile snippets:\n" + "\n\n".join(snippets)[:12_000]
+    )
+    data = _parse_json(llm.complete(system, user, json_mode=True))
+    suspects = [s for s in data.get("suspects", []) if isinstance(s, str)]
+    return {
+        "hypothesis": data.get("hypothesis", ""),
+        "suspects": suspects or state.get("suspects", []),
+        "log": [f"locate: {len(hits)} grep hits, suspects={suspects[:3]}"],
+    }
+
+
+def repro(state: BugFixState) -> dict:
+    llm: LLM = state["_llm"]  # type: ignore[typeddict-item]
+    system = (
+        "[repro] You write minimal reproductions for bugs. "
+        "Reply with a short fenced code block or steps that reproduce the defect."
+    )
+    user = (
+        f"Bug: {state.get('bug')}\nHypothesis: {state.get('hypothesis', '')}\n"
+        f"Suspects: {state.get('suspects', [])}"
+    )
+    text = llm.complete(system, user)
+    artifact = _write_artifact(state, f"repro-{state.get('attempts', 0)}.md", text)
+    return {
+        "repro": text,
+        "artifacts": [artifact] if artifact else [],
+        "log": ["repro: reproduction drafted"],
+    }
+
+
+def fix(state: BugFixState) -> dict:
+    llm: LLM = state["_llm"]  # type: ignore[typeddict-item]
+    system = (
+        "[fix] You are a senior game-client engineer. Produce a minimal patch. "
+        "Reply with one fenced ```diff block (unified diff) and nothing else."
+    )
+    user = (
+        f"Bug: {state.get('bug')}\nHypothesis: {state.get('hypothesis', '')}\n"
+        f"Repro:\n{state.get('repro', '')[:3000]}\n"
+        f"Suspects: {state.get('suspects', [])}\n"
+        f"Previous verification failure:\n{state.get('verify_output', '')[-3000:]}"
+    )
+    text = llm.complete(system, user)
+    patch = _parse_fence(text, "diff") or text
+    files = re.findall(r"^\+\+\+\s+(?:b/)?(.+)$", patch, re.M)
+    artifact = _write_artifact(state, f"patch-{state.get('attempts', 0)}.diff", patch)
+    return {
+        "patch": patch,
+        "patch_files": files,
+        "artifacts": [artifact] if artifact else [],
+        "log": [f"fix: patch for {len(files)} file(s)"],
+    }
+
+
+def verify(state: BugFixState) -> dict:
+    repo = state.get("repo") or None
+    attempts = state.get("attempts", 0)
+    build_cmd = (state.get("build_cmd") or "").strip()
+    if build_cmd:
+        code, output = run_cmd(build_cmd, cwd=repo)
+        if code != 0:
+            return {
+                "verify_ok": False,
+                "verify_output": output,
+                "attempts": attempts + 1,
+                "log": [f"verify: build failed exit={code}"],
+            }
+    test_cmd = (state.get("test_cmd") or "").strip()
+    if not test_cmd:
+        ok = bool(state.get("patch"))
+        return {
+            "verify_ok": ok,
+            "verify_output": "no test_cmd configured; degraded verification (patch non-empty)",
+            "attempts": attempts + (0 if ok else 1),
+            "log": ["verify: degraded (no test_cmd)"],
+        }
+    code, output = run_cmd(test_cmd, cwd=repo)
+    ok = code == 0
+    return {
+        "verify_ok": ok,
+        "verify_output": output,
+        "attempts": attempts + (0 if ok else 1),
+        "log": [f"verify: exit={code}"],
+    }
+
+
+def route_verify(state: BugFixState) -> str:
+    if state.get("verify_ok"):
+        return "review"
+    if state.get("attempts", 0) >= state.get("max_attempts", DEFAULT_MAX_ATTEMPTS):
+        return "escalate"
+    return "retry"
+
+
+def review(state: BugFixState) -> dict:
+    llm: LLM = state["_llm"]  # type: ignore[typeddict-item]
+    system = (
+        "[review] You adversarially review bug-fix patches. "
+        "Reply with JSON: {\"verdict\": one of [pass, warn, fail], \"notes\": str}"
+    )
+    user = (
+        f"Bug: {state.get('bug')}\nPatch:\n{state.get('patch', '')[:6000]}\n"
+        f"Verification output:\n{state.get('verify_output', '')[-3000:]}"
+    )
+    data = _parse_json(llm.complete(system, user, json_mode=True))
+    verdict = data.get("verdict", "warn")
+    return {
+        "review_verdict": verdict,
+        "review_notes": data.get("notes", ""),
+        # A failed review consumes one attempt so the retry cycle always
+        # converges to escalate instead of looping forever.
+        "attempts": state.get("attempts", 0) + (1 if verdict == "fail" else 0),
+        "log": [f"review: {verdict}"],
+    }
+
+
+def route_review(state: BugFixState) -> str:
+    if state.get("review_verdict") == "fail":
+        if state.get("attempts", 0) >= state.get("max_attempts", DEFAULT_MAX_ATTEMPTS):
+            return "escalate"
+        return "retry"
+    return "gate"
+
+
+def gate(state: BugFixState) -> dict:
+    return {
+        "status": "awaiting_approval",
+        "log": ["gate: waiting for human approval (resume with --approve/--reject)"],
+    }
+
+
+def finalize(state: BugFixState) -> dict:
+    report = "\n".join(
+        [
+            f"# Bugfix report: {state.get('task_id', '?')}",
+            f"- category: {state.get('category', '?')} / {state.get('severity', '?')}",
+            f"- attempts: {state.get('attempts', 0)}",
+            f"- verify: {'ok' if state.get('verify_ok') else 'failed'}",
+            f"- review: {state.get('review_verdict', '?')} {state.get('review_notes', '')}",
+            f"- patch files: {', '.join(state.get('patch_files', [])) or 'none'}",
+            f"- hypothesis: {state.get('hypothesis', '')}",
+        ]
+    )
+    artifact = _write_artifact(state, "report.md", report)
+    return {
+        "status": "done",
+        "approved": True,
+        "report": report,
+        "artifacts": [artifact] if artifact else [],
+        "log": ["finalize: approved"],
+    }
+
+
+def escalate(state: BugFixState) -> dict:
+    report = (
+        f"# Bugfix escalated: {state.get('task_id', '?')}\n"
+        f"- attempts: {state.get('attempts', 0)}/{state.get('max_attempts', DEFAULT_MAX_ATTEMPTS)}\n"
+        f"- last verify output:\n```\n{state.get('verify_output', '')[-4000:]}\n```\n"
+        f"- review notes: {state.get('review_notes', '')}\n"
+    )
+    artifact = _write_artifact(state, "escalation.md", report)
+    return {
+        "status": "failed",
+        "approved": False,
+        "report": report,
+        "artifacts": [artifact] if artifact else [],
+        "log": ["escalate: retry budget exhausted"],
+    }

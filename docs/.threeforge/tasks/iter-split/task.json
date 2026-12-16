@@ -1,0 +1,7 @@
+{
+  "task_id": "iter-split",
+  "kind": "design",
+  "title": "bugfix-loop 迭代拆分 issue 设计",
+  "created": "2026-12-16",
+  "deliverable": "GitHub Issue 正文 markdown（docs/.threeforge/tasks/iter-split/design/）"
+}

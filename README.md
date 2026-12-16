@@ -1,0 +1,85 @@
+# bugfix-loop
+
+基于 LangGraph 的 Bug 修复循环图：分类 → 定位 → 复现 → 出补丁 → 验证 → 对抗审查 → 人工门禁，无网络环境自动降级到零依赖的 minigraph 引擎。
+
+## 图结构
+
+```
+entry ──┬─(fix)──────► intake ─┬─(failed)──► END
+        │                     └─(ok)──► classify → locate → repro → fix → verify
+        ├─(rework)──────────────────────────────────────────────────────► locate
+        └─(finalize)─► finalize ──► END
+
+verify ─┬─(ok)─────────────────► review ─┬─(pass/warn)─────► gate ──► END
+        ├─(retry)──────────────► locate  ├─(fail, retry)───► locate
+        └─(over budget)────────► escalate└─(over budget)───► escalate ──► END
+```
+
+`gate` 只把 `status` 置为 `awaiting_approval` 并落盘，人工审批由 CLI 的 `resume` 完成。
+
+## 快速开始
+
+离线（零依赖，minigraph 引擎）：
+
+```bash
+PYTHONPATH=src python3 -m bugfix_loop run --task examples/task.example.json
+```
+
+联网后安装 LangGraph，`runtime.py` 自动切换，无需改代码：
+
+```bash
+pip install -e ".[langgraph]"
+bugfix-loop engine        # {"engine": "langgraph"}
+```
+
+## 三锻集成契约
+
+CLI 命令（全局 `--home DIR` 指定状态根目录，默认当前目录，需写在子命令之前）：
+
+| 命令 | 说明 |
+|------|------|
+| `bugfix-loop run --task PATH [--thread-id ID] [--auto-approve] [--max-attempts N] [--out FILE]` | 跑一个任务，停在门禁或终态 |
+| `bugfix-loop resume THREAD_ID (--approve \| --reject REASON)` | 人工审批：通过 → finalize，驳回 → 回到 locate |
+| `bugfix-loop inspect THREAD_ID` | 线程摘要（status/attempts/category/review_verdict/report/artifacts/log 尾部 10 条） |
+| `bugfix-loop engine` | 打印当前引擎 `{"engine": "minigraph" \| "langgraph"}` |
+
+输出：stdout 为 JSON（`indent=2`，`ensure_ascii=false`）。`run` / `resume` 的结果字段：
+
+```
+status, thread_id, attempts, verify_ok, category, severity,
+review_verdict, patch_files, report, artifacts
+```
+
+退出码：`0` 成功执行（含 `status == "failed"` 的业务失败）；`1` 运行错误（任务/线程不存在、JSON 非法等，原因写 stderr）。
+
+状态目录（跨进程的「检查点」）：
+
+```
+<home>/.bugfix-loop/threads/<thread_id>/state.json   # 完整状态，resume/inspect 的依据
+<home>/.bugfix-loop/threads/<thread_id>/*.md|*.diff   # repro / patch / report 等产物
+```
+
+已知限制：并发 resume 同一线程没有文件锁（`state.json` 单次写入是原子的，但「读-改-写」整体不互斥）。
+
+## LLM 配置
+
+`llm.py` 按环境变量 > `.env` > 默认值解析。默认无 key 时用 `mock`（确定性离线输出，测试与演示用）。
+
+| 变量 | 说明 |
+|------|------|
+| `BUGFIX_LLM_PROVIDER` | `mock` / `openai-compatible` / `anthropic` |
+| `BUGFIX_LLM_BASE_URL` | OpenAI 兼容端点（默认 `https://api.openai.com/v1`） |
+| `BUGFIX_LLM_API_KEY` | API key（anthropic 也可用 `ANTHROPIC_API_KEY`） |
+| `BUGFIX_LLM_MODEL` | 模型名 |
+
+参考 `.env.example`。
+
+## 设计说明
+
+人审放在 CLI 层而不是 LangGraph 的 `interrupt`：`gate` 节点只写 `status = awaiting_approval` 并把状态存进 `state.json`，`resume` 在新进程里读回状态、改 `phase` 后重新 `invoke`。这样跨进程恢复不依赖 checkpointer / sqlite saver，也不要求两次调用共享 Python 进程；`inspect` 同样是纯读文件。
+
+## 安全与边界
+
+- `test_cmd` / `build_cmd` 来自任务文件，通过 shell 执行：任务文件必须来自可信来源（三锻的委派提示或你自己）。
+- 补丁只写入线程产物目录（`*.diff`），**不会自动改仓库**；`allow_write` 为预留字段，人审通过后再由外部流程应用。
+- `repo` 内的文件读取经过 `safe_repo_path` 约束，拒绝 `../` 逃逸。

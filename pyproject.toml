@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bugfix-loop"
+version = "0.1.0"
+description = "LangGraph bug-fix loop with a zero-dependency fallback engine"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+langgraph = ["langgraph>=0.2"]
+
+[project.scripts]
+bugfix-loop = "bugfix_loop.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

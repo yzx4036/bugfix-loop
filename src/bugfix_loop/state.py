@@ -1,0 +1,56 @@
+"""Shared state for the bugfix loop graph.
+
+The state is a plain TypedDict so it works with both LangGraph and the
+built-in mini engine.  Fields marked ``total=False`` are optional; the graph
+merges each node's returned dict into the running state.
+"""
+
+from __future__ import annotations
+
+import operator
+from typing import Annotated, TypedDict
+
+
+class BugFixState(TypedDict, total=False):
+    # --- task input (from task.json) ---
+    task_id: str
+    repo: str                      # repository root to inspect
+    bug: str                       # defect description
+    logs: str                      # crash log / stack trace
+    test_cmd: str                  # command used to verify the fix
+    build_cmd: str                 # optional build command
+    max_attempts: int
+    allow_write: bool              # write patch files into the repo
+
+    # --- runtime control ---
+    phase: str                     # "fix" | "finalize" | "rework"
+    attempts: int
+    thread_id: str                 # persisted thread identifier (resume / inspect)
+    artifacts_dir: str             # thread artifact directory (repro / patch / report)
+
+    # --- analysis ---
+    category: str                  # engine-crash | logic | asset | perf | build
+    severity: str                  # low | medium | high
+    suspects: list[str]            # candidate files
+    hypothesis: str
+    repro: str                     # reproduction snippet / steps
+
+    # --- fix ---
+    patch: str                     # unified diff or full-file replacement
+    patch_files: list[str]         # files touched by the patch
+
+    # --- verification ---
+    verify_ok: bool
+    verify_output: str
+
+    # --- review / gate ---
+    review_verdict: str            # pass | warn | fail
+    review_notes: str
+    reject_reason: str
+    approved: bool
+
+    # --- output ---
+    status: str                    # running | awaiting_approval | done | failed
+    report: str
+    artifacts: Annotated[list[str], operator.add]   # append-only across nodes
+    log: Annotated[list[str], operator.add]
