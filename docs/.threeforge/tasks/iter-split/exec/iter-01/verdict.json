@@ -1,0 +1,1 @@
+{"verdict":"adjust","blocking":5,"notes":"锁前判定与非有限超时破坏串行/上限，LLM 分类和 Anthropic 解码漂移，并发验收测试随机假红。"}

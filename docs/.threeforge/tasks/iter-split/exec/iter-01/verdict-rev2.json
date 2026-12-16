@@ -1,0 +1,1 @@
+{"verdict": "adjust", "blocking": 1, "notes": "N1 仅修复 os.open 窗口；mkdir 的 EEXIST/rmdir 竞态仍可泄漏 FileExistsError。"}

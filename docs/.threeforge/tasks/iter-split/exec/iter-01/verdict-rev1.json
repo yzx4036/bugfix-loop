@@ -1,0 +1,1 @@
+{"verdict":"adjust","blocking":1,"notes":"F1-F5 均已真修，但空线程目录清理新增 mkdir/os.open 竞态，会使并发取锁泄漏 FileNotFoundError。"}

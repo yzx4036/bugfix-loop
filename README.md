@@ -59,7 +59,7 @@ review_verdict, patch_files, report, artifacts
 <home>/.bugfix-loop/threads/<thread_id>/*.md|*.diff   # repro / patch / report 等产物
 ```
 
-已知限制：并发 resume 同一线程没有文件锁（`state.json` 单次写入是原子的，但「读-改-写」整体不互斥）。
+已知限制：并发 `resume` / `run` 同一线程由线程锁（`<thread_dir>/.lock`）串行化；等锁超时见 `BUGFIX_THREAD_LOCK_TIMEOUT`（默认 10 秒，超时按运行错误退出码 1）。`inspect` 是纯读，不参与加锁。跨机器共享目录（NFS 等）上的锁语义不做保证。Windows 的 `msvcrt` 锁分支已实现，但**未在 CI 验证**（CI 矩阵只跑 ubuntu/macos）。
 
 ## LLM 配置
 
@@ -71,6 +71,8 @@ review_verdict, patch_files, report, artifacts
 | `BUGFIX_LLM_BASE_URL` | OpenAI 兼容端点（默认 `https://api.openai.com/v1`） |
 | `BUGFIX_LLM_API_KEY` | API key（anthropic 也可用 `ANTHROPIC_API_KEY`） |
 | `BUGFIX_LLM_MODEL` | 模型名 |
+| `BUGFIX_LLM_TIMEOUT` | 单次请求超时秒数（默认 120） |
+| `BUGFIX_LLM_MAX_RETRIES` | 瞬时错误（超时/连接重置/429/5xx）的重试次数（默认 2）；永久错误（400/401/403/404/422）不重试 |
 
 参考 `.env.example`。
 

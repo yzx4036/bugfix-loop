@@ -8,16 +8,33 @@ Runs on the zero-dependency minigraph engine with the deterministic
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import math
+import multiprocessing
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from bugfix_loop.llm import MockLLM  # noqa: E402
+from bugfix_loop import llm as llm_mod  # noqa: E402
+from bugfix_loop import runner as runner_mod  # noqa: E402
+from bugfix_loop.llm import (  # noqa: E402
+    AnthropicLLM,
+    LLMPermanentError,
+    LLMResponseError,
+    LLMTransientError,
+    MockLLM,
+    OpenAICompatLLM,
+)
 from bugfix_loop.minigraph import END, StateGraph  # noqa: E402
 from bugfix_loop.runner import (  # noqa: E402
     inspect as inspect_thread,
@@ -56,6 +73,194 @@ class BrokenTest(unittest.TestCase):
     def test_broken(self):
         self.assertEqual(1, 2)
 '''
+
+
+# --------------------------------------------------------------------------- #
+# helpers: local LLM stub server + real multiprocessing workers
+# --------------------------------------------------------------------------- #
+
+
+class _StubHandler(BaseHTTPRequestHandler):
+    """Plays back ``server.plan`` step by step and counts requests."""
+
+    def do_POST(self):  # noqa: N802 - http.server API
+        server = self.server
+        with server.counter_lock:
+            server.requests += 1
+            index = server.requests - 1
+        step = server.plan[min(index, len(server.plan) - 1)]
+        if step.get("delay"):
+            time.sleep(step["delay"])
+        payload = step.get("body", "").encode("utf-8")
+        self.send_response(step.get("status", 200))
+        for key, value in step.get("headers", {}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *args):  # silence per-request stderr noise
+        pass
+
+
+@contextlib.contextmanager
+def stub_llm_server(plan):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+    server.plan = plan
+    server.requests = 0
+    server.counter_lock = threading.Lock()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        yield server, f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _wait_for(path, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while not Path(path).exists():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {path}")
+        time.sleep(0.01)
+
+
+def _lock_is_held(lock_path) -> bool:
+    """Probe an advisory lock from a second fd (separate fds conflict)."""
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        if os.name == "nt":  # pragma: no cover - Windows branch is unverified
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return False
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _hold_lock_worker(home, thread_id, marker, hold_seconds):
+    """Child process: hold the thread lock, announce it, then sleep."""
+    with runner_mod.thread_lock(home, thread_id, timeout=10):
+        Path(marker).write_text("locked", encoding="utf-8")
+        time.sleep(hold_seconds)
+
+
+def _reject_worker(home, thread_id, reason, ready_dir, index, total):
+    """Child process: file barrier, then reject the thread."""
+    ready = Path(ready_dir)
+    (ready / f"ready-{index}").write_text("1", encoding="utf-8")
+    deadline = time.monotonic() + 15
+    while len(list(ready.iterdir())) < total:
+        if time.monotonic() > deadline:
+            raise RuntimeError("barrier timeout")
+        time.sleep(0.005)
+    resume(thread_id, approved=False, reason=reason, home=home, llm=MockLLM())
+
+
+def _slow_init_worker(home, thread_id, marker, go_path, backup_path):
+    """Child process: hold the thread lock, then emulate run's first save."""
+    with runner_mod.thread_lock(home, thread_id):
+        Path(marker).write_text("locked", encoding="utf-8")
+        _wait_for(go_path)
+        state = json.loads(Path(backup_path).read_text(encoding="utf-8"))
+        runner_mod.save_state(home, thread_id, state)
+
+
+def _resume_worker(home, thread_id, reason, started_path, outcome_path):
+    """Child process: resume the thread and report the outcome to the parent."""
+    Path(started_path).write_text("started", encoding="utf-8")
+    try:
+        result = resume(
+            thread_id, approved=False, reason=reason, home=home, llm=MockLLM()
+        )
+    except Exception as exc:  # noqa: BLE001 - report it to the parent process
+        Path(outcome_path).write_text(
+            f"error: {type(exc).__name__}: {exc}", encoding="utf-8"
+        )
+        raise
+    Path(outcome_path).write_text(f"ok: {result.get('status')}", encoding="utf-8")
+
+
+def _cleanup_race_worker(home, thread_id, marker, go_path, done_path):
+    """Child: park between mkdir and os.open(.lock), then take the lock."""
+    lock_path = runner_mod.thread_lock_path(home, thread_id)
+    real_open = os.open
+    paused = []
+
+    def gated_open(path, flags, mode=0o777, *, dir_fd=None):
+        if not paused and os.fspath(path) == str(lock_path):
+            paused.append(True)
+            Path(marker).write_text("paused", encoding="utf-8")
+            _wait_for(go_path)
+        if dir_fd is not None:
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+        return real_open(path, flags, mode)
+
+    with mock.patch.object(os, "open", gated_open):
+        with runner_mod.thread_lock(home, thread_id, timeout=10):
+            Path(done_path).write_text("done", encoding="utf-8")
+
+
+def _mkdir_exists_race_worker(home, thread_id, marker, go_path, done_path):
+    """Child: park inside mkdir(exist_ok=True) between EEXIST and is_dir()."""
+    target = runner_mod.thread_lock_path(home, thread_id).parent
+    real_is_dir = Path.is_dir
+    paused = []
+
+    def gated_is_dir(self):
+        if not paused and self == target:
+            paused.append(True)
+            Path(marker).write_text("paused", encoding="utf-8")
+            _wait_for(go_path)
+        return real_is_dir(self)
+
+    with mock.patch.object(Path, "is_dir", gated_is_dir):
+        with runner_mod.thread_lock(home, thread_id, timeout=10):
+            Path(done_path).write_text("done", encoding="utf-8")
+
+
+_REJECT_EVENT_PREFIX = "resume: rejected by reviewer: "
+
+
+def _audit_reasons(log):
+    """Reject reasons from exact audit events (never arbitrary substrings)."""
+    return [
+        line[len(_REJECT_EVENT_PREFIX) :]
+        for line in log
+        if line.startswith(_REJECT_EVENT_PREFIX)
+    ]
+
+
+class _AlwaysTransientLLM(MockLLM):
+    """Fails on every call, counting calls (the runner must not retry)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def complete(self, system, user, *, json_mode=False):
+        self.calls += 1
+        raise LLMTransientError("stub transient failure", provider="stub", attempts=1)
 
 
 class BugFixLoopTests(unittest.TestCase):
@@ -229,6 +434,624 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertEqual(summary["status"], "awaiting_approval")
         self.assertIsInstance(summary["log"], list)
         self.assertLessEqual(len(summary["log"]), 10)
+
+    def test_result_and_inspect_field_sets_unchanged(self):
+        first = run_task(self.write_task(), home=self.home, llm=self.llm)
+        self.assertEqual(
+            set(first),
+            {
+                "status",
+                "thread_id",
+                "attempts",
+                "verify_ok",
+                "category",
+                "severity",
+                "review_verdict",
+                "patch_files",
+                "report",
+                "artifacts",
+            },
+        )
+        summary = inspect_thread(first["thread_id"], home=self.home)
+        self.assertEqual(
+            set(summary),
+            {
+                "thread_id",
+                "status",
+                "attempts",
+                "category",
+                "review_verdict",
+                "report",
+                "artifacts",
+                "log",
+            },
+        )
+
+    # -- iteration 01: thread id length ---------------------------------
+
+    def test_thread_id_length_limit(self):
+        allowed = "a" * 60
+        self.assertEqual(validate_thread_id(allowed), allowed)
+        with self.assertRaises(ValueError) as raised:
+            validate_thread_id("a" * 61)
+        self.assertIn("60", str(raised.exception))
+
+    def test_generated_thread_id_respects_limit(self):
+        thread_id = runner_mod.new_thread_id({"task_id": "x" * 200})
+        self.assertLessEqual(len(thread_id), runner_mod.THREAD_ID_MAX_LEN)
+        self.assertEqual(validate_thread_id(thread_id), thread_id)
+
+    def test_cli_rejects_overlong_thread_id(self):
+        from bugfix_loop import cli
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                cli.main(
+                    [
+                        "--home",
+                        str(self.home),
+                        "run",
+                        "--task",
+                        self.write_task(),
+                        "--thread-id",
+                        "a" * 61,
+                    ]
+                )
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("60", stderr.getvalue())
+
+    # -- iteration 01: thread lock --------------------------------------
+
+    def test_lock_backend_selection(self):
+        expected = "msvcrt" if os.name == "nt" else "fcntl"
+        self.assertEqual(runner_mod._LOCK_IMPL, expected)
+
+    def test_run_allows_thread_dir_with_only_lock_file(self):
+        thread_id = "only-lock"
+        lock_dir = runner_mod.thread_dir(self.home, thread_id)
+        lock_dir.mkdir(parents=True)
+        (lock_dir / runner_mod.LOCK_FILENAME).write_text("", encoding="utf-8")
+        result = run_task(
+            self.write_task(), home=self.home, thread_id=thread_id, llm=self.llm
+        )
+        self.assertEqual(result["status"], "awaiting_approval")
+        self.assertTrue((lock_dir / "state.json").is_file())
+
+    def test_lock_file_not_in_state_or_inspect_summary(self):
+        first = run_task(self.write_task(), home=self.home, llm=self.llm)
+        thread_id = first["thread_id"]
+        thread_path = runner_mod.thread_dir(self.home, thread_id)
+        self.assertTrue((thread_path / runner_mod.LOCK_FILENAME).exists())
+        state = self.thread_state(thread_id)
+        self.assertNotIn(".lock", json.dumps(state))
+        self.assertFalse(
+            any(str(a).endswith(".lock") for a in state.get("artifacts") or [])
+        )
+        summary = inspect_thread(thread_id, home=self.home)
+        self.assertNotIn(".lock", json.dumps(summary))
+
+    def test_thread_lock_timeout_reports_thread_and_path(self):
+        thread_id = "held"
+        runner_mod.thread_dir(self.home, thread_id).mkdir(parents=True)
+        marker = self.root / "marker-timeout"
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(
+            target=_hold_lock_worker,
+            args=(str(self.home), thread_id, str(marker), 30),
+        )
+        proc.start()
+        try:
+            _wait_for(marker)
+            with mock.patch.dict(
+                os.environ, {"BUGFIX_THREAD_LOCK_TIMEOUT": "0.2"}
+            ):
+                with self.assertRaises(TimeoutError) as raised:
+                    with runner_mod.thread_lock(self.home, thread_id):
+                        pass
+            message = str(raised.exception)
+            self.assertIn(thread_id, message)
+            self.assertIn(
+                str(runner_mod.thread_lock_path(self.home, thread_id)), message
+            )
+        finally:
+            proc.kill()
+            proc.join(5)
+        self.assertFalse(proc.is_alive())
+
+    def test_inspect_not_blocked_by_lock(self):
+        first = run_task(self.write_task(), home=self.home, llm=self.llm)
+        thread_id = first["thread_id"]
+        marker = self.root / "marker-inspect"
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(
+            target=_hold_lock_worker,
+            args=(str(self.home), thread_id, str(marker), 30),
+        )
+        proc.start()
+        try:
+            _wait_for(marker)
+            start = time.monotonic()
+            summary = inspect_thread(thread_id, home=self.home)
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(summary["thread_id"], thread_id)
+        finally:
+            proc.kill()
+            proc.join(5)
+
+    def test_lock_released_after_crash(self):
+        thread_id = "crashy"
+        runner_mod.thread_dir(self.home, thread_id).mkdir(parents=True)
+        marker = self.root / "marker-crash"
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(
+            target=_hold_lock_worker,
+            args=(str(self.home), thread_id, str(marker), 30),
+        )
+        proc.start()
+        try:
+            _wait_for(marker)
+            self.assertTrue(
+                _lock_is_held(runner_mod.thread_lock_path(self.home, thread_id))
+            )
+        finally:
+            proc.kill()
+            proc.join(5)
+        self.assertFalse(proc.is_alive())
+        # The OS released the dead process's lock: acquisition must succeed.
+        with runner_mod.thread_lock(self.home, thread_id, timeout=5):
+            pass
+
+    def test_resume_waits_for_initializing_run(self):
+        first = run_task(self.write_task(), home=self.home, llm=self.llm)
+        thread_id = first["thread_id"]
+        base_attempts = self.thread_state(thread_id)["attempts"]
+        thread_path = runner_mod.thread_dir(self.home, thread_id)
+        backup = self.root / "state-backup.json"
+        backup.write_text(
+            (thread_path / "state.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        # Emulate run's initialisation window: lock held, state not yet written.
+        (thread_path / "state.json").unlink()
+        marker = self.root / "marker-init"
+        go_path = self.root / "go"
+        started = self.root / "resume-started"
+        outcome = self.root / "resume-outcome"
+        ctx = multiprocessing.get_context("spawn")
+        proc_a = ctx.Process(
+            target=_slow_init_worker,
+            args=(str(self.home), thread_id, str(marker), str(go_path), str(backup)),
+        )
+        proc_b = ctx.Process(
+            target=_resume_worker,
+            args=(str(self.home), thread_id, "late", str(started), str(outcome)),
+        )
+        proc_a.start()
+        try:
+            _wait_for(marker)
+            proc_b.start()
+            _wait_for(started)
+            time.sleep(0.4)  # B reaches the lock while state.json is absent
+            go_path.write_text("go", encoding="utf-8")
+            proc_a.join(30)
+            proc_b.join(60)
+            self.assertEqual(proc_a.exitcode, 0)
+            self.assertEqual(proc_b.exitcode, 0)
+        finally:
+            for proc in (proc_a, proc_b):
+                if proc.is_alive():
+                    proc.kill()
+                proc.join(5)
+        self.assertTrue(
+            outcome.read_text(encoding="utf-8").startswith("ok:"),
+            outcome.read_text(encoding="utf-8"),
+        )
+        state = self.thread_state(thread_id)
+        self.assertEqual(state["attempts"], base_attempts + 1)
+        self.assertEqual(_audit_reasons(state["log"]), ["late"])
+
+    def test_resume_missing_thread_leaves_no_directory(self):
+        missing = "ghost-thread"
+        with self.assertRaises(FileNotFoundError):
+            resume(missing, approved=True, home=self.home, llm=self.llm)
+        self.assertFalse(runner_mod.thread_dir(self.home, missing).exists())
+
+    def test_lock_acquisition_survives_directory_cleanup(self):
+        thread_id = "cleanup-race"
+        lock_path = runner_mod.thread_lock_path(self.home, thread_id)
+        marker = self.root / "at-open"
+        go_path = self.root / "go"
+        done_path = self.root / "done"
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(
+            target=_cleanup_race_worker,
+            args=(
+                str(self.home),
+                thread_id,
+                str(marker),
+                str(go_path),
+                str(done_path),
+            ),
+        )
+        proc.start()
+        try:
+            with runner_mod.file_lock(lock_path, timeout=5):
+                _wait_for(marker)  # the child is parked right before os.open
+                runner_mod._remove_unused_thread_dir(lock_path)
+            self.assertFalse(lock_path.parent.exists())
+            go_path.write_text("go", encoding="utf-8")
+        finally:
+            go_path.write_text("go", encoding="utf-8")
+            proc.join(30)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(5)
+        self.assertEqual(proc.exitcode, 0)
+        self.assertTrue(done_path.exists())
+
+    def test_lock_acquisition_survives_mkdir_exists_race(self):
+        thread_id = "mkdir-exists-race"
+        lock_path = runner_mod.thread_lock_path(self.home, thread_id)
+        marker = self.root / "at-is-dir"
+        go_path = self.root / "go"
+        done_path = self.root / "done"
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(
+            target=_mkdir_exists_race_worker,
+            args=(
+                str(self.home),
+                thread_id,
+                str(marker),
+                str(go_path),
+                str(done_path),
+            ),
+        )
+        proc.start()
+        try:
+            with runner_mod.file_lock(lock_path, timeout=5):
+                _wait_for(marker)  # the child is parked inside mkdir()
+                runner_mod._remove_unused_thread_dir(lock_path)
+            self.assertFalse(lock_path.parent.exists())
+        finally:
+            go_path.write_text("go", encoding="utf-8")
+            proc.join(30)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(5)
+        self.assertEqual(proc.exitcode, 0)
+        self.assertTrue(done_path.exists())
+
+    def test_non_finite_timeout_values_are_rejected(self):
+        for raw in ("inf", "-inf", "nan", "1e309"):
+            with self.subTest(value=raw), mock.patch.dict(
+                os.environ,
+                {
+                    "BUGFIX_THREAD_LOCK_TIMEOUT": raw,
+                    "BUGFIX_LLM_TIMEOUT": raw,
+                },
+            ):
+                lock_timeout = runner_mod._thread_lock_timeout()
+                self.assertTrue(math.isfinite(lock_timeout))
+                self.assertGreaterEqual(lock_timeout, 0)
+                llm_timeout = llm_mod.llm_timeout()
+                self.assertTrue(math.isfinite(llm_timeout))
+                self.assertGreaterEqual(llm_timeout, 0)
+
+    def test_non_finite_explicit_lock_timeout_still_expires(self):
+        thread_id = "finite-lock"
+        lock_path = runner_mod.thread_lock_path(self.home, thread_id)
+        with runner_mod.file_lock(lock_path, timeout=5):
+            with mock.patch.object(runner_mod, "DEFAULT_THREAD_LOCK_TIMEOUT", 0.2):
+                for bad in (float("inf"), float("-inf"), float("nan"), 1e309):
+                    start = time.monotonic()
+                    with self.assertRaises(TimeoutError):
+                        with runner_mod.thread_lock(
+                            self.home, thread_id, timeout=bad
+                        ):
+                            pass
+                    self.assertLess(time.monotonic() - start, 2.0)
+
+    # -- iteration 01: concurrent rejects (real processes) --------------
+
+    def test_serial_rejects_accumulate_attempts(self):
+        first = run_task(self.write_task(), home=self.home, llm=self.llm)
+        thread_id = first["thread_id"]
+        base_attempts = self.thread_state(thread_id)["attempts"]
+        for reason in ("r0", "r1"):
+            result = resume(
+                thread_id, approved=False, reason=reason, home=self.home, llm=self.llm
+            )
+            self.assertEqual(result["status"], "awaiting_approval")
+        state = self.thread_state(thread_id)
+        self.assertEqual(state["attempts"], base_attempts + 2)
+        self.assertEqual(_audit_reasons(state["log"]), ["r0", "r1"])
+
+    def test_concurrent_rejects_are_serialized(self):
+        first = run_task(self.write_task(), home=self.home, llm=self.llm)
+        thread_id = first["thread_id"]
+        base_attempts = self.thread_state(thread_id)["attempts"]
+        ready_dir = self.root / "ready"
+        ready_dir.mkdir()
+        ctx = multiprocessing.get_context("spawn")
+        procs = [
+            ctx.Process(
+                target=_reject_worker,
+                args=(str(self.home), thread_id, reason, str(ready_dir), index, 2),
+            )
+            for index, reason in enumerate(("r0", "r1"))
+        ]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(60)
+            self.assertEqual(proc.exitcode, 0)
+        state = self.thread_state(thread_id)
+        self.assertEqual(state["attempts"], base_attempts + 2)
+        self.assertEqual(sorted(_audit_reasons(state["log"])), ["r0", "r1"])
+
+    # -- iteration 01: failure snapshots --------------------------------
+
+    def _single_thread_state(self) -> dict:
+        threads = self.home / ".bugfix-loop" / "threads"
+        thread_ids = [child.name for child in threads.iterdir()]
+        self.assertEqual(len(thread_ids), 1, thread_ids)
+        return self.thread_state(thread_ids[0])
+
+    def test_invoke_failure_writes_snapshot_and_exits_1(self):
+        from bugfix_loop import cli
+
+        stub = _AlwaysTransientLLM()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(runner_mod, "get_llm", return_value=stub), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["--home", str(self.home), "run", "--task", self.write_task()]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn("Traceback", stderr.getvalue())
+        # The runner does not retry and the graph never reaches later nodes.
+        self.assertEqual(stub.calls, 1)
+        state = self._single_thread_state()
+        self.assertEqual(state["status"], "failed")
+        self.assertTrue(any("invoke_error" in line for line in state["log"]))
+
+    def test_unknown_provider_snapshot_and_exit_1(self):
+        from bugfix_loop import cli
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"BUGFIX_LLM_PROVIDER": "bogus"}), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["--home", str(self.home), "run", "--task", self.write_task()]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn("Traceback", stderr.getvalue())
+        state = self._single_thread_state()
+        self.assertEqual(state["status"], "failed")
+        self.assertTrue(
+            any("unknown BUGFIX_LLM_PROVIDER" in line for line in state["log"])
+        )
+
+    def test_http_401_snapshot_and_exit_1(self):
+        from bugfix_loop import cli
+
+        with stub_llm_server([{"status": 401, "body": "unauthorized"}]) as (
+            server,
+            base,
+        ):
+            llm = OpenAICompatLLM(
+                base_url=base + "/v1", api_key="k", model="m", timeout=5
+            )
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(runner_mod, "get_llm", return_value=llm), \
+                    mock.patch.object(llm_mod, "_sleep", lambda _delay: None), \
+                    contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = cli.main(
+                    ["--home", str(self.home), "run", "--task", self.write_task()]
+                )
+            self.assertEqual(server.requests, 1)
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn("Traceback", stderr.getvalue())
+        state = self._single_thread_state()
+        self.assertEqual(state["status"], "failed")
+        self.assertTrue(
+            any(
+                "invoke_error" in line and "401" in line
+                for line in state["log"]
+            )
+        )
+
+    def test_failure_snapshot_is_saved_while_lock_is_held(self):
+        observed = []
+        real_save = runner_mod.save_state
+
+        def probing_save(home, thread_id, state):
+            held = _lock_is_held(runner_mod.thread_lock_path(home, thread_id))
+            observed.append((state.get("status"), held))
+            return real_save(home, thread_id, state)
+
+        with mock.patch.object(runner_mod, "save_state", probing_save):
+            with self.assertRaises(LLMTransientError):
+                run_task(self.write_task(), home=self.home, llm=_AlwaysTransientLLM())
+        failed_saves = [held for status, held in observed if status == "failed"]
+        self.assertTrue(failed_saves, observed)
+        self.assertTrue(all(failed_saves), observed)
+
+    def test_verify_failure_cli_exit_0(self):
+        from bugfix_loop import cli
+
+        stdout = io.StringIO()
+        task = self.write_task(
+            test_cmd='python3 -c "import sys; sys.exit(1)"', max_attempts=1
+        )
+        with mock.patch.object(runner_mod, "get_llm", return_value=MockLLM()), \
+                contextlib.redirect_stdout(stdout):
+            code = cli.main(["--home", str(self.home), "run", "--task", task])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["status"], "failed")
+
+    # -- iteration 01: LLM retry / classification (local stub) ----------
+
+    def _openai_llm(self, base):
+        return OpenAICompatLLM(
+            base_url=base + "/v1", api_key="k", model="m", timeout=5
+        )
+
+    def test_retry_on_500_then_success(self):
+        openai_body = json.dumps({"choices": [{"message": {"content": "hello"}}]})
+        anthropic_body = json.dumps({"content": [{"type": "text", "text": "hello"}]})
+        for provider, ok_body in (("openai", openai_body), ("anthropic", anthropic_body)):
+            with self.subTest(provider=provider), stub_llm_server(
+                [{"status": 500, "body": "boom"}, {"status": 200, "body": ok_body}]
+            ) as (server, base):
+                sleeps = []
+                with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                    if provider == "openai":
+                        llm = self._openai_llm(base)
+                    else:
+                        llm = AnthropicLLM(
+                            api_key="k", model="m", timeout=5, base_url=base
+                        )
+                    self.assertEqual(llm.complete("s", "u"), "hello")
+                self.assertEqual(server.requests, 2)
+                self.assertEqual(len(sleeps), 1)
+
+    def test_retry_after_header_is_honoured(self):
+        ok_body = json.dumps({"choices": [{"message": {"content": "ok"}}]})
+        with stub_llm_server(
+            [
+                {"status": 429, "body": "slow down", "headers": {"Retry-After": "0"}},
+                {"status": 200, "body": ok_body},
+            ]
+        ) as (server, base):
+            sleeps = []
+            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                self.assertEqual(self._openai_llm(base).complete("s", "u"), "ok")
+            self.assertEqual(server.requests, 2)
+            self.assertEqual(sleeps, [0.0])
+
+    def test_401_fails_fast_without_retry(self):
+        with stub_llm_server([{"status": 401, "body": "nope"}]) as (server, base):
+            sleeps = []
+            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                with self.assertRaises(LLMPermanentError) as raised:
+                    self._openai_llm(base).complete("s", "u")
+            self.assertEqual(server.requests, 1)
+            self.assertEqual(sleeps, [])
+            self.assertEqual(raised.exception.status, 401)
+            self.assertEqual(raised.exception.attempts, 1)
+
+    def test_timeout_exhausts_retries(self):
+        with mock.patch.dict(
+            os.environ, {"BUGFIX_LLM_MAX_RETRIES": "2"}
+        ), stub_llm_server([{"status": 200, "body": "{}", "delay": 1.0}]) as (
+            server,
+            base,
+        ):
+            sleeps = []
+            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                llm = OpenAICompatLLM(
+                    base_url=base + "/v1", api_key="k", model="m", timeout=0.05
+                )
+                with self.assertRaises(LLMTransientError) as raised:
+                    llm.complete("s", "u")
+            self.assertEqual(raised.exception.attempts, 3)
+            self.assertEqual(server.requests, 3)
+            self.assertEqual(len(sleeps), 2)
+
+    def test_invalid_json_response_is_not_retried(self):
+        with stub_llm_server([{"status": 200, "body": "not-json"}]) as (server, base):
+            sleeps = []
+            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                with self.assertRaises(LLMResponseError):
+                    self._openai_llm(base).complete("s", "u")
+            self.assertEqual(server.requests, 1)
+            self.assertEqual(sleeps, [])
+
+    def test_max_retries_zero_single_request(self):
+        with mock.patch.dict(
+            os.environ, {"BUGFIX_LLM_MAX_RETRIES": "0"}
+        ), stub_llm_server([{"status": 500, "body": "boom"}]) as (server, base):
+            sleeps = []
+            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                with self.assertRaises(LLMTransientError) as raised:
+                    self._openai_llm(base).complete("s", "u")
+            self.assertEqual(server.requests, 1)
+            self.assertEqual(raised.exception.attempts, 1)
+            self.assertEqual(sleeps, [])
+
+    def test_malformed_responses_are_llm_response_errors(self):
+        cases = {
+            "openai": (
+                ("missing field", {"choices": [{"message": {}}]}),
+                ("empty choices", {"choices": []}),
+                ("wrong type", {"choices": [{"message": {"content": 42}}]}),
+                ("not json", "not-json"),
+            ),
+            "anthropic": (
+                ("missing field", {"content": [{}]}),
+                ("empty content", {"content": []}),
+                ("wrong type", {"content": [{"text": 42}]}),
+                ("not json", "not-json"),
+            ),
+        }
+        expected_provider = {"openai": "openai-compatible", "anthropic": "anthropic"}
+        for provider, variants in cases.items():
+            for label, payload in variants:
+                body = payload if isinstance(payload, str) else json.dumps(payload)
+                with self.subTest(provider=provider, case=label), stub_llm_server(
+                    [{"status": 200, "body": body}]
+                ) as (server, base):
+                    sleeps = []
+                    with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                        if provider == "openai":
+                            llm = self._openai_llm(base)
+                        else:
+                            llm = AnthropicLLM(
+                                api_key="k", model="m", timeout=5, base_url=base
+                            )
+                        with self.assertRaises(LLMResponseError) as raised:
+                            llm.complete("s", "u")
+                    self.assertEqual(server.requests, 1)
+                    self.assertEqual(sleeps, [])
+                    self.assertEqual(
+                        raised.exception.provider, expected_provider[provider]
+                    )
+                    self.assertEqual(raised.exception.attempts, 1)
+
+    def test_transient_statuses_retry(self):
+        ok_body = json.dumps({"choices": [{"message": {"content": "ok"}}]})
+        for status in (500, 502, 503, 504):
+            with self.subTest(status=status), stub_llm_server(
+                [{"status": status, "body": "boom"}, {"status": 200, "body": ok_body}]
+            ) as (server, base):
+                sleeps = []
+                with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                    self.assertEqual(self._openai_llm(base).complete("s", "u"), "ok")
+                self.assertEqual(server.requests, 2)
+                self.assertEqual(len(sleeps), 1)
+
+    def test_unlisted_5xx_is_permanent(self):
+        for status in (501, 505):
+            with self.subTest(status=status), stub_llm_server(
+                [{"status": status, "body": "nope"}]
+            ) as (server, base):
+                sleeps = []
+                with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                    with self.assertRaises(LLMPermanentError) as raised:
+                        self._openai_llm(base).complete("s", "u")
+                self.assertEqual(server.requests, 1)
+                self.assertEqual(sleeps, [])
+                self.assertEqual(raised.exception.status, status)
+                self.assertEqual(raised.exception.attempts, 1)
 
     # -- minigraph engine invariants ------------------------------------
 
