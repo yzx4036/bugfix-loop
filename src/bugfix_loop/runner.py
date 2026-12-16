@@ -17,6 +17,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
@@ -154,6 +155,26 @@ def _thread_lock_timeout() -> float:
     return _coerce_timeout(raw or None, DEFAULT_THREAD_LOCK_TIMEOUT)
 
 
+#: Per-path mutexes serialising threads of *this* process.  OS advisory locks
+#: alone are not a reliable intra-process mutex: ``flock`` is per open file
+#: description and Windows ``msvcrt`` byte-range locks are granted per handle,
+#: so two threads opening the same lock file can both believe they hold it.
+#: Keys are normalised paths; the dict is bounded by the number of distinct
+#: lock files a process ever touches.
+_process_locks: dict[str, threading.Lock] = {}
+_process_locks_guard = threading.Lock()
+
+
+def _process_lock_for(path: Path) -> threading.Lock:
+    """One mutex per lock-file path (case-insensitive on Windows)."""
+    key = os.path.normcase(os.path.abspath(os.fspath(path)))
+    with _process_locks_guard:
+        lock = _process_locks.get(key)
+        if lock is None:
+            lock = _process_locks[key] = threading.Lock()
+        return lock
+
+
 def _same_inode(fd: int, path: Path) -> bool:
     """True when the open ``fd`` still refers to the file at ``path``."""
     try:
@@ -222,17 +243,28 @@ def _acquire_lock(path: Path, *, timeout: float) -> int:
 def file_lock(path: str | Path, *, timeout: float = DEFAULT_THREAD_LOCK_TIMEOUT):
     """Hold an exclusive advisory lock on ``path`` for the duration of the block.
 
-    Polls a non-blocking OS lock (``fcntl.flock`` on POSIX, ``msvcrt.locking``
-    on Windows) and raises ``TimeoutError`` once ``timeout`` seconds elapse.
+    Takes a process-wide mutex for the path first (OS locks do not reliably
+    exclude threads of one process, see ``_process_lock_for``), then polls a
+    non-blocking OS lock (``fcntl.flock`` on POSIX, ``msvcrt.locking`` on
+    Windows).  Raises ``TimeoutError`` once ``timeout`` seconds elapse.
     """
     path = Path(path)
     timeout = _coerce_timeout(timeout, DEFAULT_THREAD_LOCK_TIMEOUT)
-    fd = _acquire_lock(path, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    mutex = _process_lock_for(path)
+    if not mutex.acquire(timeout=timeout):
+        raise TimeoutError(
+            f"timed out after {timeout:g}s waiting for the file lock: {path}"
+        )
     try:
-        yield path
+        fd = _acquire_lock(path, timeout=max(0.0, deadline - time.monotonic()))
+        try:
+            yield path
+        finally:
+            _release_lock(fd)
+            os.close(fd)
     finally:
-        _release_lock(fd)
-        os.close(fd)
+        mutex.release()
 
 
 def _remove_unused_thread_dir(lock_path: Path) -> None:
@@ -595,6 +627,20 @@ def _file_mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
+def _mode_matches(path: Path, mode: int) -> bool:
+    """True when ``path`` carries ``mode`` (on Windows: the read-only bit).
+
+    Windows has no POSIX permission bits: ``chmod`` only toggles the
+    read-only flag and ``stat`` reports a synthetic mode (0o666 writable /
+    0o444 read-only).  Comparing full modes there would reject every write,
+    so only the one bit the platform actually stores is asserted.
+    """
+    actual = _file_mode(path)
+    if os.name == "nt":
+        return bool(actual & stat.S_IWRITE) == bool(mode & stat.S_IWRITE)
+    return actual == mode
+
+
 def _assert_no_symlink(repo: Path, rel: str) -> None:
     """Refuse targets whose path (or any parent inside ``repo``) is a symlink.
 
@@ -836,7 +882,7 @@ def _restore_file(backup: Path, target: Path, item: dict) -> None:
         os.chmod(tmp, int(item["mode"]))
         if _sha256_file(tmp) != item["sha256"]:
             raise OSError(f"restored content mismatch for {item['path']}")
-        if _file_mode(tmp) != int(item["mode"]):
+        if not _mode_matches(tmp, int(item["mode"])):
             raise OSError(f"restored mode mismatch for {item['path']}")
         os.replace(tmp, target)
     except BaseException:
@@ -1032,17 +1078,19 @@ def _apply_locked(
             expected = _MODE_TO_CHMOD[mode]
             target = repo / rel
             os.chmod(target, expected)
-            actual = _file_mode(target)
-            if actual != expected:
+            if not _mode_matches(target, expected):
                 raise ValueError(
-                    f"failed to set mode {oct(expected)} on {rel} (got {oct(actual)})"
+                    f"failed to set mode {oct(expected)} on {rel} "
+                    f"(got {oct(_file_mode(target))})"
                 )
 
         state = dict(state)
         state["applied"] = True
         state["applied_files"] = files
         state["apply_output"] = output
-        state["backup_dir"] = str(backup_dir)
+        # Store the canonical path: callers (and error messages) resolve it
+        # later, and an 8.3 short name on Windows would never compare equal.
+        state["backup_dir"] = str(backup_dir.resolve())
         save_state(home, thread_id, state)
         return {
             "thread_id": thread_id,

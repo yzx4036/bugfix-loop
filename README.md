@@ -50,7 +50,7 @@ Windows 前提与已知限制：
 - `verify` 与非 git 仓库上的 `apply` 需要系统 `patch`（Git for Windows 的 `usr/bin` 自带，或安装 GNU patch 并加入 `PATH`）。找不到时两者**明确失败**（错误信息含平台与安装提示），不会静默通过；依赖 `patch` 的测试会自动 skip，因此 Windows 上的 skipped 数可能更多。
 - 文档示例命令写作 `python3`；Windows 上用 `python`。测试内部的子进程命令统一用 `sys.executable`。
 - 被进程持有的锁文件在 Windows 上无法删除，空线程目录的清理是 best-effort，可能留下只含 `.lock` 的目录。
-- POSIX 权限位在 Windows 上不生效（`chmod` 只映射只读位）：带 `new file mode` 的补丁在 `apply --write` 时的 mode 校验无法通过，会回滚并报错。
+- POSIX 权限位在 Windows 上不生效（`chmod` 只映射只读位）：mode 的设置与校验在 Windows 上只断言只读位（0o444 只读，0o644/0o755 可写），完整权限位仅在 POSIX 上校验。
 
 ## 三锻集成契约
 

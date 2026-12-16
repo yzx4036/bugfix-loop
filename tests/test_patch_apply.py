@@ -649,11 +649,40 @@ class ApplyTestBase(unittest.TestCase):
     def sha(self, rel: str) -> str:
         return hashlib.sha256((self.repo / rel).read_bytes()).hexdigest()
 
+    def assert_mode(self, raw_mode: int, expected: int, label: str = "") -> None:
+        """Compare modes; on Windows only the read-only bit is expressible."""
+        actual = stat.S_IMODE(raw_mode)
+        if os.name == "nt":
+            self.assertEqual(
+                bool(actual & stat.S_IWRITE),
+                bool(expected & stat.S_IWRITE),
+                label,
+            )
+        else:
+            self.assertEqual(actual, expected, label)
+
     def mode(self, rel: str) -> int:
         return stat.S_IMODE((self.repo / rel).stat().st_mode)
 
 
 class ApplyCommandTests(ApplyTestBase):
+    def test_mode_matches_compares_readonly_bit_on_windows(self):
+        """Windows stores no POSIX bits: only the read-only flag is asserted."""
+        target = self.repo / "a.txt"
+        self.write("a.txt", "one\n")
+        cases = (
+            (0o666, 0o644, True),
+            (0o666, 0o755, True),
+            (0o666, 0o444, False),
+            (0o444, 0o444, True),
+            (0o444, 0o644, False),
+        )
+        for actual, expected, matches in cases:
+            with self.subTest(actual=oct(actual), expected=oct(expected)), \
+                    mock.patch.object(runner_mod, "_file_mode", return_value=actual), \
+                    mock.patch.object(runner_mod.os, "name", "nt"):
+                self.assertEqual(runner_mod._mode_matches(target, expected), matches)
+
     @requires_patch
     def test_preview_then_write(self):
         self.write("a.txt", "one\n")
@@ -901,7 +930,9 @@ class ApplyCommandTests(ApplyTestBase):
         code, _, err = self.run_cli("apply", thread, "--revert")
         self.assertEqual(code, 1)
         self.assertIn("backup corrupted", err)
-        self.assertIn(str(bad), err)
+        # The revert path resolves the backup dir before reporting: compare
+        # canonical paths (Windows may spell the temp dir as an 8.3 short name).
+        self.assertIn(str(bad.resolve()), err)
         # The batch pre-check aborts before writing: both files unchanged.
         self.assertEqual(self.snapshot(), before)
         self.assertEqual((self.repo / "a.txt").read_text(encoding="utf-8"), "two\n")
@@ -928,7 +959,7 @@ class ApplyCommandTests(ApplyTestBase):
             path = self.repo / rel
             self.assertTrue(path.is_file(), rel)
             self.assertEqual(path.read_text(encoding="utf-8"), content, rel)
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, rel)
+            self.assert_mode(path.stat().st_mode, mode, rel)
         current = {
             p.relative_to(self.repo).as_posix()
             for p in self.repo.rglob("*")
@@ -1091,7 +1122,6 @@ class ApplyCommandTests(ApplyTestBase):
         self.assertEqual(self.mode("a.txt"), original_mode)
 
     @requires_patch
-    @unittest.skipIf(os.name == "nt", "POSIX mode bits are not stored on Windows")
     def test_create_mode_ignores_umask(self):
         for backend in ("plain", "git"):
             with self.subTest(backend=backend):
@@ -1120,8 +1150,8 @@ class ApplyCommandTests(ApplyTestBase):
                 finally:
                     os.umask(old_umask)
                 self.assertEqual(code, 0, err)
-                self.assertEqual(self.mode("new.txt"), 0o644)
-                self.assertEqual(self.mode("bin/tool.sh"), 0o755)
+                self.assert_mode(self.mode("new.txt"), 0o644, "new.txt")
+                self.assert_mode(self.mode("bin/tool.sh"), 0o755, "bin/tool.sh")
                 code, _, err = self.run_cli("apply", thread, "--revert")
                 self.assertEqual(code, 0, err)
                 self.assertFalse((self.repo / "new.txt").exists())

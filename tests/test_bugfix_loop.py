@@ -129,7 +129,9 @@ class _StubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(payload)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The client hung up early (Windows reports WinError 10053 as
+            # ConnectionAbortedError); nothing left to serve.
             pass
 
     def log_message(self, *args):  # silence per-request stderr noise
@@ -609,6 +611,32 @@ class BugFixLoopTests(unittest.TestCase):
     def test_lock_backend_selection(self):
         expected = "msvcrt" if os.name == "nt" else "fcntl"
         self.assertEqual(runner_mod._LOCK_IMPL, expected)
+
+    def test_file_lock_serialises_threads_even_without_os_lock(self):
+        """The in-process mutex alone must exclude threads of one process.
+
+        Windows ``msvcrt`` byte-range locks are granted per handle, so the OS
+        lock does not reliably exclude two threads of the same process; the
+        no-op ``_try_lock`` below models exactly that, and the mutex must
+        still serialise them.
+        """
+        lock_path = runner_mod.thread_lock_path(self.home, "mutex-only")
+        outcome = []
+
+        def worker():
+            try:
+                with runner_mod.file_lock(lock_path, timeout=0.2):
+                    outcome.append("acquired")
+            except TimeoutError:
+                outcome.append("timeout")
+
+        with mock.patch.object(runner_mod, "_try_lock", lambda fd: None), \
+                mock.patch.object(runner_mod, "_release_lock", lambda fd: None):
+            with runner_mod.file_lock(lock_path, timeout=5):
+                thread = threading.Thread(target=worker)
+                thread.start()
+                thread.join(5)
+        self.assertEqual(outcome, ["timeout"])
 
     @requires_patch
     def test_run_allows_thread_dir_with_only_lock_file(self):
