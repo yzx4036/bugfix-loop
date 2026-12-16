@@ -107,6 +107,8 @@ design/issue-02-<slug>.md
 | R3 | 中文/英文 | README 英文为主 | 团队默认中文 | 设计文档全中文，标识符原文 | ~/AGENTS.md |
 | R4 | 基线 skipped 数 | F10：当前 21 tests OK（1 skipped） | #06 新增 parity 模块离线 skip 后，全量 discover 为 2 skipped | 基线判据统一写成「`OK` 且 skipped 数等于预期（#06 前 1，#06 后 2）」，禁止多份 issue 各自写死 `skipped=1` | A4 证据核验（2026-12-16） |
 | R5 | parity 模块的 skipped 计数（AMEND R4，不覆盖 R4 原文） | R4：`skipped` 数等于预期（#06 前 1，#06 后 2） | parity 若用多个测试方法，skip 数会随方法数增长，原稿可得 1/2/5 等不同读数（REVIEW-CODEX.md §2） | R4 的 skipped 数按「1 + parity 模块测试方法数」计；本轮强制 parity 用单一顶层 test + subTest ⇒ 离线全量恰为 2 skipped | 编排层裁定 rev1（M8） |
+| R6 | 合并票的行数上限 | 每份 issue ≤120 行 | 按相关性合并两票后，判据总量不变，硬压 120 行必然删判据 | 合并票上限 ≤200 行；不得为过门删除任何验收判据（只压表述） | 用户 2026-12-16「按相关性合并」；A5.4 压缩纪律 |
+| R7 | 规模枚举 | S / M / L | 合并票工作量超 L | 合并票允许标 `XL` 并注明「由两张 L 合并」 | 同上 |
 
 ## 8. 成功标准（编排层验收口径）
 

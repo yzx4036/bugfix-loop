@@ -42,10 +42,21 @@
 ## 6. 产物
 
 - `00-iteration-map.md`（迭代地图与发布顺序）
-- `issue-07-patch-verify-isolation.md`（P0）
-- `issue-01-engineering-baseline.md`
-- `issue-02-thread-lock.md`
-- `issue-04-llm-resilience.md`
-- `issue-05-apply-patch.md`
-- `issue-06-engine-parity.md`
+- `issue-01-thread-state-robustness.md`（原 02+04 合并）
+- `issue-02-ci-and-engine-parity.md`（原 01+06 合并）
+- `issue-03-patch-verify-and-apply.md`（原 07+05 合并）
 - `REVIEW-CODEX.md` / `REVIEW-CODEX-REV1.md` / `REVIEW-CODEX-REV2.md`（审查留痕，只读）
+
+## 7. rev4：按相关性合并重排（2026-12-16）
+
+用户指令「重排迭代，按相关性合并 issue」。6 票 → 3 票（规则见 `00-iteration-map.md` §3）：
+
+| 新票 | 合并来源 | 被吸收的跨票约束 |
+|---|---|---|
+| #01 线程状态持久化 | 02 线程锁 + 04 失败快照 | 「失败快照必须留在线程锁内」→ 票内硬约束 |
+| #02 CI 与双引擎 | 01 CI 基线 + 06 parity | `#06 → #01` 依赖 |
+| #03 补丁闭环 | 07 隔离验证 + 05 安全应用 | `#05 → #07` 代码依赖；`parse_patch` 统一 |
+
+- 新增裁定 R6（合并票 ≤200 行，不得删判据）、R7（允许规模 `XL`），见 `requirements.md` §7。
+- 本轮是**结构重排**，未走三锻对抗轮：三票内容全部来自已定案稿（rev2 定案 + 机械收口），未新增任何设计机制，只做归并去重。合并稿由编排层自写，门禁读数：证据门 75 条引用 / 0 缺文件 / 0 越界 / 4 符号零命中（均为已知假阳）；三票行数 123 / 101 / 117（≤200）。
+- 依赖图简化为 `#01 → #03`，`#02` 独立；拓扑序 `#01, #02, #03`。
