@@ -1278,32 +1278,48 @@ class ApplyCommandTests(ApplyTestBase):
     @requires_patch
     def test_concurrent_applies_are_serialized(self):
         self.write("a.txt", "one\n")
+        # Text-mode writes may store different bytes than the source literal
+        # (Windows turns "\n" into "\r\n"): hash what is actually on disk.
+        original_sha = hashlib.sha256((self.repo / "a.txt").read_bytes()).hexdigest()
         patch_b = MODIFY_A.replace("+two", "+three")
         thread_a = self.make_thread("ta", patch=MODIFY_A, patch_files=["a.txt"])
         thread_b = self.make_thread("tb", patch=patch_b, patch_files=["a.txt"])
         results = {}
-        start = threading.Event()
+        entered = []
+        ready = {name: threading.Event() for name in ("a", "b")}
+        real_apply_locked = runner_mod._apply_locked
+
+        def recording_apply_locked(*args, **kwargs):
+            entered.append(threading.current_thread().name)
+            return real_apply_locked(*args, **kwargs)
 
         def worker(name, thread_id):
-            start.wait()
+            ready[name].set()
             try:
                 results[name] = runner_mod.apply(thread_id, home=self.home, dry_run=False)
             except Exception as exc:  # noqa: BLE001 - recorded for the assertions
                 results[name] = exc
 
         lock_path = runner_mod.repo_lock_path(self.home, self.repo)
-        with runner_mod.file_lock(lock_path, timeout=5):
-            workers = [
-                threading.Thread(target=worker, args=(name, thread_id))
-                for name, thread_id in (("a", thread_a), ("b", thread_b))
-            ]
+        with mock.patch.object(
+            runner_mod, "_apply_locked", side_effect=recording_apply_locked
+        ):
+            with runner_mod.file_lock(lock_path, timeout=5):
+                workers = [
+                    threading.Thread(target=worker, args=(name, thread_id), daemon=True)
+                    for name, thread_id in (("a", thread_a), ("b", thread_b))
+                ]
+                for item in workers:
+                    item.start()
+                for event in ready.values():
+                    self.assertTrue(event.wait(30), "worker did not start")
+                # Both threads are past the starting point: any entry into the
+                # critical section now means the repo lock does not exclude them.
+                time.sleep(0.5)
+                self.assertEqual(entered, [], results)
             for item in workers:
-                item.start()
-            start.set()
-            time.sleep(0.4)
-            self.assertEqual(results, {})  # both are waiting for the repo lock
-        for item in workers:
-            item.join(30)
+                item.join(30)
+                self.assertFalse(item.is_alive(), "worker did not finish")
         successes = [name for name, value in results.items() if isinstance(value, dict)]
         failures = [name for name, value in results.items() if isinstance(value, Exception)]
         self.assertEqual((len(successes), len(failures)), (1, 1), results)
@@ -1317,7 +1333,8 @@ class ApplyCommandTests(ApplyTestBase):
             (Path(state["backup_dir"]) / "manifest.json").read_text(encoding="utf-8")
         )
         self.assertEqual([item["path"] for item in manifest["items"]], ["a.txt"])
-        self.assertEqual(manifest["items"][0]["sha256"], hashlib.sha256(b"one\n").hexdigest())
+        # The manifest snapshots the file as it was before any write.
+        self.assertEqual(manifest["items"][0]["sha256"], original_sha)
 
     def test_reject_delete_patch(self):
         self.write("a.txt", "one\n")

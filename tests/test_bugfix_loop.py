@@ -633,9 +633,10 @@ class BugFixLoopTests(unittest.TestCase):
         with mock.patch.object(runner_mod, "_try_lock", lambda fd: None), \
                 mock.patch.object(runner_mod, "_release_lock", lambda fd: None):
             with runner_mod.file_lock(lock_path, timeout=5):
-                thread = threading.Thread(target=worker)
+                thread = threading.Thread(target=worker, daemon=True)
                 thread.start()
                 thread.join(5)
+                self.assertFalse(thread.is_alive(), "worker did not finish")
         self.assertEqual(outcome, ["timeout"])
 
     @requires_patch
@@ -872,6 +873,13 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertEqual(proc.exitcode, 0)
         self.assertTrue(done_path.exists())
 
+    def test_huge_finite_timeout_does_not_overflow(self):
+        # threading.Lock.acquire() overflows on huge finite timeouts; the
+        # mutex wait is clamped, so an uncontended lock must still work.
+        lock_path = runner_mod.thread_lock_path(self.home, "huge-timeout")
+        with runner_mod.file_lock(lock_path, timeout=1e308):
+            pass
+
     def test_non_finite_timeout_values_are_rejected(self):
         for raw in ("inf", "-inf", "nan", "1e309"):
             with self.subTest(value=raw), mock.patch.dict(
@@ -935,9 +943,17 @@ class BugFixLoopTests(unittest.TestCase):
         ]
         for proc in procs:
             proc.start()
-        for proc in procs:
-            proc.join(60)
-            self.assertEqual(proc.exitcode, 0)
+        try:
+            for proc in procs:
+                proc.join(60)
+                self.assertEqual(proc.exitcode, 0)
+        finally:
+            # Never leave a spawned child behind: a lingering non-daemon
+            # process would block interpreter exit after the test returns.
+            for proc in procs:
+                if proc.is_alive():
+                    proc.kill()
+                proc.join(5)
         state = self.thread_state(thread_id)
         self.assertEqual(state["attempts"], base_attempts + 2)
         self.assertEqual(sorted(_audit_reasons(state["log"])), ["r0", "r1"])

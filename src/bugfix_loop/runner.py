@@ -48,6 +48,10 @@ LOCK_FILENAME = ".lock"
 #: Default upper bound (seconds) for waiting on a thread lock.
 DEFAULT_THREAD_LOCK_TIMEOUT = 10.0
 
+#: Upper bound for the in-process mutex wait (see ``file_lock``): keeps huge
+#: finite timeouts from overflowing ``threading.Lock.acquire``.
+_MAX_MUTEX_WAIT = 3600.0
+
 #: Fields surfaced to CLI consumers; everything else stays in state.json.
 _RESULT_FIELDS = (
     "status",
@@ -252,7 +256,10 @@ def file_lock(path: str | Path, *, timeout: float = DEFAULT_THREAD_LOCK_TIMEOUT)
     timeout = _coerce_timeout(timeout, DEFAULT_THREAD_LOCK_TIMEOUT)
     deadline = time.monotonic() + timeout
     mutex = _process_lock_for(path)
-    if not mutex.acquire(timeout=timeout):
+    # The mutex only spans a short critical section, and Lock.acquire()
+    # overflows on huge finite timeouts (it converts them to a platform
+    # timestamp), so the wait is clamped instead of unbounded.
+    if not mutex.acquire(timeout=min(timeout, _MAX_MUTEX_WAIT)):
         raise TimeoutError(
             f"timed out after {timeout:g}s waiting for the file lock: {path}"
         )
