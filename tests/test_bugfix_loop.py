@@ -50,8 +50,15 @@ COMPUTE_PY = '''"""Score helper with an off-by-one defect."""
 
 def score(records):
     return records[0] + len(records[1:])
+
+
+def total(records):
+    """Unrelated helper: keeps the fixture realistic for patch context."""
+    return sum(records)
 '''
 
+#: A genuine defect test: the empty-input assertion is red on COMPUTE_PY and
+#: green once MockLLM's guard-clause patch is applied.
 TEST_PASS = '''import unittest
 
 from src.compute import score
@@ -61,10 +68,22 @@ class ScoreTest(unittest.TestCase):
     def test_score(self):
         self.assertEqual(score([5, 6]), 6)
 
+    def test_empty(self):
+        self.assertEqual(score([]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
 '''
+
+TEST_ALWAYS_GREEN = '''import unittest
+
+
+class GreenTest(unittest.TestCase):
+    def test_ok(self):
+        self.assertTrue(True)
+'''
+
 
 TEST_FAIL = '''import unittest
 
@@ -419,13 +438,73 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertFalse(result["verify_ok"])
 
-    def test_no_test_cmd_reaches_gate(self):
+    def test_no_test_cmd_cannot_prove_fix(self):
         result = run_task(self.write_task(test_cmd=""), home=self.home, llm=self.llm)
-        self.assertEqual(result["status"], "awaiting_approval")
+        self.assertFalse(result["verify_ok"])
+        self.assertEqual(result["status"], "failed")
+        state = self.thread_state(result["thread_id"])
+        self.assertTrue(
+            any("cannot_prove_fix" in line for line in state["log"]), state["log"]
+        )
 
     def test_auto_approve_finishes(self):
         result = run_task(self.write_task(), home=self.home, auto_approve=True, llm=self.llm)
         self.assertEqual(result["status"], "done")
+
+    def test_verify_proves_red_then_green(self):
+        result = run_task(
+            self.write_task(), home=self.home, auto_approve=True, llm=self.llm
+        )
+        self.assertEqual(result["status"], "done")
+        self.assertTrue(result["verify_ok"])
+        # patch_files is derived from the same parser as the patch body.
+        self.assertEqual(result["patch_files"], ["src/compute.py"])
+        log = "\n".join(self.thread_state(result["thread_id"])["log"])
+        self.assertIn("pre-patch red", log)
+        self.assertIn("post-patch green", log)
+
+    def test_verify_green_before_patch_cannot_prove_fix(self):
+        (self.repo / "tests" / "test_compute.py").write_text(
+            TEST_ALWAYS_GREEN, encoding="utf-8"
+        )
+        result = run_task(self.write_task(), home=self.home, llm=self.llm)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["verify_ok"])
+        state = self.thread_state(result["thread_id"])
+        self.assertTrue(any("cannot_prove_fix" in line for line in state["log"]))
+        self.assertFalse(any("awaiting_approval" in line for line in state["log"]))
+
+    def test_apply_after_auto_approve_writes_and_reverts(self):
+        from bugfix_loop import cli
+
+        compute = self.repo / "src" / "compute.py"
+        original = compute.read_text(encoding="utf-8")
+        result = run_task(
+            self.write_task(allow_write=True),
+            home=self.home,
+            auto_approve=True,
+            llm=self.llm,
+        )
+        self.assertEqual(result["status"], "done")
+        # verify never touches the real repository...
+        self.assertEqual(compute.read_text(encoding="utf-8"), original)
+
+        def run_cli(*args):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main(["--home", str(self.home), *args])
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        # ...only the explicit, approved --write does.
+        code, out, err = run_cli("apply", result["thread_id"], "--write")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["applied"])
+        self.assertIn("if not records", compute.read_text(encoding="utf-8"))
+
+        code, out, err = run_cli("apply", result["thread_id"], "--revert")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["applied"])
+        self.assertEqual(compute.read_text(encoding="utf-8"), original)
 
     def test_inspect_summary(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)

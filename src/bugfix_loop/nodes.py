@@ -14,9 +14,12 @@ from pathlib import Path
 from .llm import LLM
 from .state import BugFixState
 from .tools import (
+    check_rel_path,
     extract_keywords,
     grep_repo,
+    patch_target_paths,
     read_text,
+    repo_sandbox,
     run_cmd,
     safe_repo_path,
 )
@@ -177,46 +180,122 @@ def fix(state: BugFixState) -> dict:
     )
     text = llm.complete(system, user)
     patch = _parse_fence(text, "diff") or text
-    files = re.findall(r"^\+\+\+\s+(?:b/)?(.+)$", patch, re.M)
+    note = ""
+    try:
+        # Same parser as verify/apply: the declared file set cannot drift from
+        # the patch body (the old "+++" regex could).
+        files = patch_target_paths(patch)
+    except ValueError as exc:
+        files = []
+        note = f" (unparsable patch: {exc})"
     artifact = _write_artifact(state, f"patch-{state.get('attempts', 0)}.diff", patch)
     return {
         "patch": patch,
         "patch_files": files,
         "artifacts": [artifact] if artifact else [],
-        "log": [f"fix: patch for {len(files)} file(s)"],
+        "log": [f"fix: patch for {len(files)} file(s){note}"],
     }
 
 
 def verify(state: BugFixState) -> dict:
+    """Prove the fix in a throw-away copy: red before, green after.
+
+    The real repository is never touched: it is copied with
+    :func:`~bugfix_loop.tools.repo_sandbox`, the defect test must fail on the
+    copy, the patch is applied there, and the test must pass afterwards.
+    """
     repo = state.get("repo") or None
+    patch = state.get("patch") or ""
     attempts = state.get("attempts", 0)
     build_cmd = (state.get("build_cmd") or "").strip()
-    if build_cmd:
-        code, output = run_cmd(build_cmd, cwd=repo)
-        if code != 0:
-            return {
-                "verify_ok": False,
-                "verify_output": output,
-                "attempts": attempts + 1,
-                "log": [f"verify: build failed exit={code}"],
-            }
     test_cmd = (state.get("test_cmd") or "").strip()
-    if not test_cmd:
-        ok = bool(state.get("patch"))
+
+    if not repo or not patch.strip():
         return {
-            "verify_ok": ok,
-            "verify_output": "no test_cmd configured; degraded verification (patch non-empty)",
-            "attempts": attempts + (0 if ok else 1),
-            "log": ["verify: degraded (no test_cmd)"],
+            "verify_ok": False,
+            "verify_output": "nothing to verify: repo or patch is empty",
+            "attempts": attempts + 1,
+            "log": ["verify: skipped (empty repo or patch)"],
         }
-    code, output = run_cmd(test_cmd, cwd=repo)
-    ok = code == 0
-    return {
-        "verify_ok": ok,
-        "verify_output": output,
-        "attempts": attempts + (0 if ok else 1),
-        "log": [f"verify: exit={code}"],
-    }
+    if not test_cmd:
+        # No defect test means no evidence: a patch that merely keeps a green
+        # suite green proves nothing.
+        return {
+            "verify_ok": False,
+            "verify_output": "cannot prove fix: no test_cmd configured",
+            "attempts": attempts + 1,
+            "log": ["verify: cannot_prove_fix (no test_cmd)"],
+        }
+
+    repo_path = str(Path(repo).expanduser().resolve())
+    try:
+        with repo_sandbox(repo_path) as sandbox:
+            sandbox_str = str(sandbox)
+            # Validate every target inside the copy *before running anything*:
+            # -p1-stripped header paths plus the declared patch_files.  A
+            # symlinked parent that points outside the copy is refused here.
+            targets = patch_target_paths(patch)
+            for rel in state.get("patch_files") or []:
+                rel = check_rel_path(rel)
+                if rel not in targets:
+                    targets.append(rel)
+            for rel in targets:
+                safe_repo_path(sandbox_str, rel)
+
+            code, output = run_cmd(test_cmd, cwd=sandbox_str)
+            if code == 0:
+                return {
+                    "verify_ok": False,
+                    "verify_output": output,
+                    "attempts": attempts + 1,
+                    "log": ["verify: cannot_prove_fix (defect test is green before the patch)"],
+                }
+            pre_code, pre_output = code, output
+
+            code, apply_output = run_cmd(
+                "patch -p1 --batch --forward", cwd=sandbox_str, input_text=patch
+            )
+            if code != 0:
+                return {
+                    "verify_ok": False,
+                    "verify_output": (
+                        f"{pre_output}\npatch failed (exit {code}):\n{apply_output}"
+                    ),
+                    "attempts": attempts + 1,
+                    "log": [
+                        f"verify: pre-patch red (exit={pre_code})",
+                        f"verify: patch apply failed (exit={code})",
+                    ],
+                }
+
+            log = [f"verify: pre-patch red (exit={pre_code})", "verify: patch applied"]
+            if build_cmd:
+                code, output = run_cmd(build_cmd, cwd=sandbox_str)
+                if code != 0:
+                    return {
+                        "verify_ok": False,
+                        "verify_output": output,
+                        "attempts": attempts + 1,
+                        "log": log + [f"verify: post-patch build failed (exit={code})"],
+                    }
+            code, output = run_cmd(test_cmd, cwd=sandbox_str)
+            ok = code == 0
+            log.append(
+                "verify: post-patch green" if ok else f"verify: post-patch still failing (exit={code})"
+            )
+            return {
+                "verify_ok": ok,
+                "verify_output": output,
+                "attempts": attempts + (0 if ok else 1),
+                "log": log,
+            }
+    except (OSError, ValueError) as exc:
+        return {
+            "verify_ok": False,
+            "verify_output": f"verify failed: {exc}",
+            "attempts": attempts + 1,
+            "log": [f"verify: unsafe or unreadable patch/repo: {exc}"],
+        }
 
 
 def route_verify(state: BugFixState) -> str:

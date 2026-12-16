@@ -49,6 +49,12 @@ class BugFixState(TypedDict, total=False):
     reject_reason: str
     approved: bool
 
+    # --- patch application (apply subcommand, after human approval) ---
+    applied: bool                  # patch written into the repo
+    applied_files: list[str]       # repo-relative paths written by apply
+    apply_output: str              # combined git/patch output of the last apply/revert
+    backup_dir: str                # <thread_dir>/backup/<apply_id> (manifest + file copies)
+
     # --- output ---
     status: str                    # running | awaiting_approval | done | failed
     report: str

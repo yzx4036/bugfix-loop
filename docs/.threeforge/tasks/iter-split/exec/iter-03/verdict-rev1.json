@@ -1,0 +1,1 @@
+{"verdict": "adjust", "blocking": 3, "notes": "M2 多文件恢复仍非事务化，M5 parity CI 仍红，且固定恢复临时文件名会静默覆盖并删除用户文件。"}

@@ -8,11 +8,15 @@ is what lets human approval live in the CLI instead of a graph interrupt.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
+import stat
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
@@ -21,6 +25,14 @@ from pathlib import Path
 from .graph import build_graph
 from .llm import get_llm
 from .nodes import DEFAULT_MAX_ATTEMPTS
+from .tools import (
+    check_rel_path,
+    parse_patch,
+    patch_real_path,
+    repo_sandbox,
+    run_cmd,
+    safe_repo_path,
+)
 
 THREADS_DIRNAME = ".bugfix-loop"
 
@@ -539,3 +551,531 @@ def inspect(thread_id: str, home: str | Path = ".") -> dict:
         "artifacts": state.get("artifacts"),
         "log": log[-10:],
     }
+
+
+# --------------------------------------------------------------------------- #
+# patch application (apply subcommand)
+# --------------------------------------------------------------------------- #
+#
+# Applying a patch writes the repository, so it needs two locks: the thread
+# lock (state is read-modify-written) and a repo-scoped lock shared by every
+# thread that targets the same repository.  Lock order is always
+# thread -> repo in every entry point, never the reverse.
+
+#: Directory (under ``<home>/.bugfix-loop``) holding repo-scoped lock files.
+LOCKS_DIRNAME = "locks"
+
+#: Directory (under a thread dir) holding per-apply manifests and backups.
+BACKUP_DIRNAME = "backup"
+
+#: Git file modes this project is willing to materialise.
+_MODE_TO_CHMOD = {"100644": 0o644, "100755": 0o755}
+
+#: Patch categories the apply command refuses (anything but modify / create).
+_UNSUPPORTED_KINDS = ("delete", "rename", "copy", "mode", "binary")
+
+
+def repo_lock_path(home: str | Path, repo: str | Path) -> Path:
+    """Lock file serialising apply/revert across threads on one repository."""
+    resolved = str(Path(repo).expanduser().resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+    return Path(home).expanduser() / THREADS_DIRNAME / LOCKS_DIRNAME / f"repo-{digest}.lock"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def _assert_no_symlink(repo: Path, rel: str) -> None:
+    """Refuse targets whose path (or any parent inside ``repo``) is a symlink.
+
+    Checked segment by segment with ``lstat`` semantics: a link is refused no
+    matter where it points, because ``patch -p1`` would replace it with a
+    regular file and the manifest only models regular files / new files.
+    """
+    current = Path(repo)
+    for part in rel.split("/"):
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlink: {rel} ({current} is a symlink)"
+            )
+
+
+def _entry_category(entry) -> str | None:
+    """Unsupported category name for one patch entry, or ``None`` if supported."""
+    if entry.kind in _UNSUPPORTED_KINDS:
+        return entry.kind
+    if entry.mode == "120000":
+        return "symlink"
+    if entry.mode == "160000":
+        return "submodule"
+    if entry.mode not in (None, "100644", "100755"):
+        return f"mode {entry.mode}"
+    return None
+
+
+def _validate_patch_for_apply(patch: str, declared) -> dict[str, tuple[str, str | None]]:
+    """Parse and fully validate the patch body before anything is written.
+
+    Returns ``{relative path: (kind, git mode)}``.  Raises ``ValueError`` naming
+    the offending category and path, or listing both path sets when the
+    ``patch_files`` declaration does not match the patch body.
+    """
+    entries = parse_patch(patch)
+    if not entries:
+        raise ValueError("thread has no parseable patch")
+    parsed: dict[str, tuple[str, str | None]] = {}
+    for entry in entries:
+        label = entry.new_path or entry.old_path or "?"
+        category = _entry_category(entry)
+        if category:
+            raise ValueError(f"unsupported patch category {category!r}: {label}")
+        if entry.kind == "create":
+            if entry.old_path is not None:
+                raise ValueError(
+                    f"malformed create entry (old end is not /dev/null): {label}"
+                )
+            rel = patch_real_path(entry.new_path or "")
+        elif entry.kind == "modify":
+            if entry.old_path is None or entry.new_path is None:
+                raise ValueError(f"malformed modify entry (missing old/new end): {label}")
+            old_rel = patch_real_path(entry.old_path)
+            new_rel = patch_real_path(entry.new_path)
+            if old_rel != new_rel:
+                raise ValueError(
+                    f"unsupported patch category 'rename': {old_rel} -> {new_rel}"
+                )
+            rel = new_rel
+        else:  # pragma: no cover - every kind is classified above
+            raise ValueError(f"unsupported patch category {entry.kind!r}: {label}")
+        parsed[check_rel_path(rel)] = (entry.kind, entry.mode)
+
+    declared_set = {check_rel_path(rel) for rel in declared or []}
+    if set(parsed) != declared_set:
+        raise ValueError(
+            "patch_files declaration does not match the patch body: "
+            f"declared={sorted(declared_set)} parsed={sorted(parsed)}"
+        )
+    return parsed
+
+
+def _run_patch_cmd(cmd: str, repo: Path, patch: str) -> tuple[int, str]:
+    code, output = run_cmd(cmd, cwd=str(repo), input_text=patch)
+    return code, f"$ {cmd}\n{output}".rstrip()
+
+
+def _patch_commands(repo: Path) -> tuple[str, str, bool]:
+    """(check command, real command, is_git_worktree) for ``repo``."""
+    if (repo / ".git").exists():
+        return "git apply --check", "git apply", True
+    # -N (--forward) makes an already-applied patch a hard error instead of
+    # silently reversing it; the rest keeps rejects/backups out of the repo.
+    flags = "-N --batch --no-backup-if-mismatch --reject-file=-"
+    return f"patch --dry-run -p1 {flags}", f"patch -p1 {flags}", False
+
+
+def _tree_snapshot(root: Path) -> dict[str, tuple]:
+    """Files and symlinks under ``root`` keyed by posix relative path."""
+    snapshot: dict[str, tuple] = {}
+    for path in sorted(Path(root).rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            snapshot[rel] = ("link", os.readlink(path))
+        elif path.is_file():
+            snapshot[rel] = ("file", _sha256_file(path), _file_mode(path))
+    return snapshot
+
+
+def _backend_targets(repo: Path, patch: str, parsed: dict, real_cmd: str) -> set[str]:
+    """Paths the *backend* actually changes, measured by applying in a copy.
+
+    The parser never certifies itself: the patch is applied with the real
+    command inside a throw-away copy and the before/after snapshot diff must
+    equal the parsed target set.  Any mismatch (or an apply failure there) is
+    a hard error before the real repository is touched.
+    """
+    with repo_sandbox(repo) as sandbox:
+        for rel in parsed:
+            (sandbox / rel).parent.mkdir(parents=True, exist_ok=True)
+        before = _tree_snapshot(sandbox)
+        code, output = run_cmd(real_cmd, cwd=str(sandbox), input_text=patch)
+        if code != 0:
+            raise ValueError(
+                f"patch does not apply in the validation copy (exit {code}):\n{output}"
+            )
+        after = _tree_snapshot(sandbox)
+    changed = {
+        rel for rel in set(before) | set(after) if before.get(rel) != after.get(rel)
+    }
+    if changed != set(parsed):
+        raise ValueError(
+            "patch target mismatch between parser and backend: "
+            f"parsed={sorted(parsed)} backend={sorted(changed)}"
+        )
+    return changed
+
+
+def _verify_backup(backup: Path, item: dict) -> None:
+    """A backup must match the manifest before it is trusted for a restore."""
+    if not backup.is_file():
+        raise ValueError(f"backup missing: {backup}")
+    digest = _sha256_file(backup)
+    if digest != item["sha256"]:
+        raise ValueError(
+            f"backup corrupted (sha256 mismatch): {backup} "
+            f"(expected {item['sha256']}, got {digest})"
+        )
+    if _file_mode(backup) != int(item["mode"]):
+        raise ValueError(
+            f"backup corrupted (mode mismatch): {backup} "
+            f"(expected {oct(int(item['mode']))}, got {oct(_file_mode(backup))})"
+        )
+
+
+def _manifest_item(repo: Path, rel: str) -> dict:
+    """Snapshot one target before writing (type, sha256, mode, backup path)."""
+    target = repo / rel
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise ValueError(f"unsupported target type (not a regular file): {rel}")
+    missing_dirs = []
+    parent = Path(rel).parent
+    while str(parent) not in ("", "."):
+        if not (repo / parent).exists():
+            missing_dirs.append(parent.as_posix())
+        parent = parent.parent
+    created_dirs = sorted(missing_dirs, key=lambda p: (p.count("/"), p))
+    if target.is_file():
+        return {
+            "path": rel,
+            "existed_before": True,
+            "type": "regular",
+            "sha256": _sha256_file(target),
+            "backup": f"files/{rel}",
+            "mode": _file_mode(target),
+            "created_dirs": [],
+        }
+    return {
+        "path": rel,
+        "existed_before": False,
+        "type": "new",
+        "sha256": None,
+        "backup": None,
+        "mode": None,
+        "created_dirs": created_dirs,
+    }
+
+
+def _precheck_backups(backup_dir: Path, items: list[dict]) -> list[str]:
+    """Verify *every* backup before any target is touched (all-or-nothing).
+
+    A rollback/revert that restored the first file and only then noticed a
+    corrupt second backup would leave a half-restored repository, so the whole
+    batch is checked up front; any error means nothing is written at all.
+    """
+    errors: list[str] = []
+    for item in items:
+        if not item.get("existed_before"):
+            continue
+        try:
+            _verify_backup(backup_dir / item["backup"], item)
+        except (OSError, ValueError) as exc:
+            errors.append(f"{item['path']}: {exc}")
+    return errors
+
+
+def _rollback(repo: Path, backup_dir: Path, items: list[dict]) -> list[str]:
+    """Undo a partial apply in reverse manifest order; returns error strings."""
+    bad_backups = _precheck_backups(backup_dir, items)
+    if bad_backups:
+        return bad_backups
+    errors: list[str] = []
+    for item in reversed(items):
+        target = repo / item["path"]
+        try:
+            if item["existed_before"]:
+                _restore_file(backup_dir / item["backup"], target, item)
+            else:
+                if target.is_symlink() or target.exists():
+                    target.unlink()
+                for directory in reversed(item.get("created_dirs") or []):
+                    try:
+                        (repo / directory).rmdir()
+                    except OSError:
+                        pass
+        except (OSError, ValueError) as exc:
+            errors.append(f"{item['path']}: {exc}")
+    return errors
+
+
+def _restore_file(backup: Path, target: Path, item: dict) -> None:
+    """Restore one file from its backup without ever writing unverified bytes.
+
+    The backup is verified *before* the target is touched; the restored
+    content is staged in a uniquely named sibling file (``mkstemp`` creates it
+    exclusively, so an existing user file can never be overwritten), hash/mode
+    checked, and only then atomically replaces the target.
+    """
+    _verify_backup(backup, item)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.bugfix-restore-", suffix=".tmp", dir=str(target.parent)
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out, backup.open("rb") as src:
+            shutil.copyfileobj(src, out)
+        os.chmod(tmp, int(item["mode"]))
+        if _sha256_file(tmp) != item["sha256"]:
+            raise OSError(f"restored content mismatch for {item['path']}")
+        if _file_mode(tmp) != int(item["mode"]):
+            raise OSError(f"restored mode mismatch for {item['path']}")
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _revert_locked(
+    thread_id: str, home: str | Path, state: dict, repo: Path, dry_run: bool
+) -> dict:
+    backup_raw = state.get("backup_dir")
+    if not backup_raw:
+        raise ValueError(f"thread {thread_id!r} has no backup manifest to revert from")
+    backup_dir = Path(backup_raw).expanduser().resolve()
+    # The persisted path is not trusted: it must stay under this thread's
+    # backup root (protects against a tampered state/manifest).
+    backup_root = (thread_dir(home, thread_id) / BACKUP_DIRNAME).resolve()
+    if backup_dir != backup_root and backup_root not in backup_dir.parents:
+        raise ValueError(
+            f"backup_dir escapes the thread backup root: {backup_dir} "
+            f"(expected under {backup_root})"
+        )
+    manifest_path = backup_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"backup manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if Path(manifest.get("repo", "")).expanduser().resolve() != repo:
+        raise ValueError(
+            f"backup manifest belongs to another repository: {manifest.get('repo')!r}"
+        )
+    items = manifest.get("items") or []
+    files = [item["path"] for item in items]
+    backup_root = backup_dir.resolve()
+    for item in items:
+        rel = check_rel_path(item["path"])
+        safe_repo_path(str(repo), rel)
+        _assert_no_symlink(repo, rel)
+        if item.get("existed_before"):
+            backup = (backup_dir / item["backup"]).resolve()
+            if backup_root != backup and backup_root not in backup.parents:
+                raise ValueError(
+                    f"backup path escapes the backup directory: {item['backup']!r}"
+                )
+
+    # All-or-nothing: a single corrupt backup aborts before any target write.
+    bad_backups = _precheck_backups(backup_dir, items)
+    if bad_backups:
+        raise ValueError(
+            "revert aborted before writing (bad backup): " + "; ".join(bad_backups)
+        )
+
+    if dry_run:
+        return {
+            "thread_id": thread_id,
+            "applied": bool(state.get("applied")),
+            "dry_run": True,
+            "files": files,
+            "output": f"would restore {len(files)} path(s) from {backup_dir}",
+        }
+
+    errors: list[str] = []
+    for item in reversed(items):
+        target = repo / item["path"]
+        try:
+            if item["existed_before"]:
+                backup = backup_dir / item["backup"]
+                if not backup.is_file():
+                    raise ValueError(f"missing backup file: {backup}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _restore_file(backup, target, item)
+            else:
+                if target.is_symlink() or target.exists():
+                    target.unlink()
+                for directory in reversed(item.get("created_dirs") or []):
+                    try:
+                        (repo / directory).rmdir()
+                    except OSError:
+                        pass
+        except (OSError, ValueError) as exc:
+            errors.append(f"{item['path']}: {exc}")
+    if errors:
+        raise ValueError(f"revert failed: {'; '.join(errors)}")
+
+    state = dict(state)
+    state["applied"] = False
+    state["applied_files"] = []
+    state["apply_output"] = f"revert: restored {len(files)} path(s) from {backup_dir}"
+    save_state(home, thread_id, state)
+    return {
+        "thread_id": thread_id,
+        "applied": False,
+        "dry_run": False,
+        "files": files,
+        "output": state["apply_output"],
+    }
+
+
+def _apply_locked(
+    thread_id: str,
+    home: str | Path,
+    state: dict,
+    repo: Path,
+    *,
+    dry_run: bool,
+    revert: bool,
+) -> dict:
+    if state.get("status") != "done":
+        raise ValueError(
+            f"thread {thread_id!r} is not done (status={state.get('status')!r}); "
+            "only approved, finished threads can be applied"
+        )
+    if state.get("approved") is not True:
+        raise ValueError(
+            f"thread {thread_id!r} is not approved (approved={state.get('approved')!r})"
+        )
+    if not dry_run and state.get("allow_write") is not True:
+        raise ValueError(
+            f"allow_write is not enabled for thread {thread_id!r}; refusing to write"
+        )
+    if revert:
+        return _revert_locked(thread_id, home, state, repo, dry_run)
+
+    patch = state.get("patch") or ""
+    if not patch.strip():
+        raise ValueError(f"thread {thread_id!r} has no patch to apply")
+    parsed = _validate_patch_for_apply(patch, state.get("patch_files"))
+    files = sorted(parsed)
+    for rel in files:
+        safe_repo_path(str(repo), rel)
+        _assert_no_symlink(repo, rel)
+
+    check_cmd, real_cmd, _is_git = _patch_commands(repo)
+    code, output = _run_patch_cmd(check_cmd, repo, patch)
+    if code != 0:
+        raise ValueError(f"patch does not apply cleanly (dry run failed):\n{output}")
+    # The parser must agree with what the backend actually writes, measured
+    # by applying the patch in a throw-away copy (no self-certification).
+    _backend_targets(repo, patch, parsed, real_cmd)
+    if dry_run:
+        return {
+            "thread_id": thread_id,
+            "applied": bool(state.get("applied")),
+            "dry_run": True,
+            "files": files,
+            "output": output,
+        }
+
+    apply_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
+    backup_dir = thread_dir(home, thread_id) / BACKUP_DIRNAME / apply_id
+    items = [_manifest_item(repo, rel) for rel in files]
+    manifest = {
+        "apply_id": apply_id,
+        "thread_id": thread_id,
+        "repo": str(repo),
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "items": items,
+    }
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    (backup_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    # Phase 1: backups. The repository has not been written yet, so a bad
+    # backup aborts here without any restore attempt.
+    for item in items:
+        if not item["existed_before"]:
+            continue
+        destination = backup_dir / item["backup"]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / item["path"], destination)
+        _verify_backup(destination, item)
+
+    # Phase 2: repository writes; any failure is rolled back from the manifest.
+    try:
+        for item in items:
+            for directory in item["created_dirs"]:
+                (repo / directory).mkdir(parents=True, exist_ok=True)
+
+        code, real_output = _run_patch_cmd(real_cmd, repo, patch)
+        output = f"{output}\n{real_output}"
+        if code != 0:
+            raise ValueError(f"patch application failed (exit {code}):\n{real_output}")
+
+        for rel, (kind, mode) in parsed.items():
+            if kind != "create" or mode not in _MODE_TO_CHMOD:
+                continue
+            expected = _MODE_TO_CHMOD[mode]
+            target = repo / rel
+            os.chmod(target, expected)
+            actual = _file_mode(target)
+            if actual != expected:
+                raise ValueError(
+                    f"failed to set mode {oct(expected)} on {rel} (got {oct(actual)})"
+                )
+
+        state = dict(state)
+        state["applied"] = True
+        state["applied_files"] = files
+        state["apply_output"] = output
+        state["backup_dir"] = str(backup_dir)
+        save_state(home, thread_id, state)
+        return {
+            "thread_id": thread_id,
+            "applied": True,
+            "dry_run": False,
+            "files": files,
+            "output": output,
+        }
+    except BaseException as exc:
+        errors = _rollback(repo, backup_dir, items)
+        if errors:
+            raise ValueError(
+                f"apply failed ({exc}) and rollback was incomplete: {'; '.join(errors)}"
+            ) from exc
+        raise
+
+
+def apply(
+    thread_id: str,
+    home: str | Path = ".",
+    dry_run: bool = True,
+    revert: bool = False,
+) -> dict:
+    """Preview, write or revert an approved thread's patch.
+
+    Locks are taken in the same order as every other entry point: the thread
+    lock first, then the repository lock (``repo_lock_path``).
+    """
+    thread_id = validate_thread_id(thread_id)
+    with thread_lock(home, thread_id, cleanup_if_unused=True):
+        state = load_state(home, thread_id)
+        repo_raw = state.get("repo")
+        if not repo_raw:
+            raise ValueError(f"thread {thread_id!r} has no repo path")
+        repo = Path(repo_raw).expanduser().resolve()
+        if not repo.is_dir():
+            raise ValueError(f"repository does not exist: {repo}")
+        with file_lock(repo_lock_path(home, repo), timeout=_thread_lock_timeout()):
+            return _apply_locked(
+                thread_id, home, state, repo, dry_run=dry_run, revert=revert
+            )

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -41,16 +42,39 @@ COMPUTE_PY = '''"""Score helper with an off-by-one defect."""
 
 def score(records):
     return records[0] + len(records[1:])
+
+
+def total(records):
+    """Unrelated helper: keeps the fixture realistic for patch context."""
+    return sum(records)
 '''
 
-TEST_PASS = """from src.compute import score
+#: A genuine defect test (red before MockLLM's guard-clause patch, green
+#: after): a suite that is green before the patch would prove nothing.
+TEST_PASS = """import unittest
 
-assert score([5, 6]) == 6
+from src.compute import score
+
+
+class ScoreTest(unittest.TestCase):
+    def test_empty(self):
+        self.assertEqual(score([]), 0)
+"""
+
+TEST_FAIL = """import unittest
+
+
+class BrokenTest(unittest.TestCase):
+    def test_broken(self):
+        self.assertEqual(1, 2)
 """
 
 #: (minigraph exception type, langgraph exception type) pairs documented in
 #: the module docstring; any other difference is an undocumented divergence.
 _KNOWN_DIVERGENCES = {("RuntimeError", "GraphRecursionError")}
+
+#: Transient sandbox path embedded in verify output / escalate reports.
+_SANDBOX_PATH_RE = re.compile(r"bugfix-sandbox-[A-Za-z0-9_.-]+")
 
 
 class _LoopState(TypedDict):
@@ -116,7 +140,7 @@ class EngineParityTests(unittest.TestCase):
                 "    return records[0] + len(records[1:])\n"
                 "IndexError: list index out of range"
             ),
-            "test_cmd": 'python3 -c "print(\'verify ok\')"',
+            "test_cmd": "python3 -m unittest discover -s tests -q",
             "max_attempts": 3,
             "allow_write": False,
         }
@@ -149,8 +173,18 @@ class EngineParityTests(unittest.TestCase):
         return json.loads(path.read_text(encoding="utf-8"))
 
     def normalized(self, state: dict) -> dict:
-        """Drop per-run fields (home/thread) and keep the CLI result contract."""
-        data = dict(state)
+        """Drop per-run fields and keep the CLI result contract.
+
+        ``verify_output`` (embedded in the escalate report) contains the
+        random ``bugfix-sandbox-*`` path of the throw-away verification copy;
+        it is scrubbed so the two engines can be compared field by field.
+        """
+        data = {
+            key: _SANDBOX_PATH_RE.sub("bugfix-sandbox-<tmp>", value)
+            if isinstance(value, str)
+            else value
+            for key, value in state.items()
+        }
         data.pop("artifacts_dir", None)
         data.pop("thread_id", None)
         data["artifacts"] = [Path(p).name for p in data.get("artifacts") or []]
@@ -210,21 +244,20 @@ class EngineParityTests(unittest.TestCase):
 
     def scenario_reject_then_escalate(self, engine: str) -> dict:
         home = self.new_home(engine, "reject")
-        marker = home / "fail.marker"
-        test_cmd = (
-            "python3 -c \"import os, sys; "
-            f"sys.exit(1 if os.path.exists({str(marker)!r}) else 0)\""
-        )
+        # Each engine run shares the repo: reset the defect test first.
+        (self.repo / "tests" / "test_compute.py").write_text(TEST_PASS, encoding="utf-8")
         first = self.cli(
             engine,
             home,
             "run",
             "--task",
-            self.write_task("reject.json", test_cmd=test_cmd, max_attempts=1),
+            self.write_task("reject.json", max_attempts=1),
         )
         self.assertEqual(first["status"], "awaiting_approval")
         base_attempts = self.state_of(home, first["thread_id"])["attempts"]
-        marker.write_text("fail", encoding="utf-8")
+        # Break the suite after the gate: the patch can no longer make it green,
+        # so the retry budget escalates.
+        (self.repo / "tests" / "test_compute.py").write_text(TEST_FAIL, encoding="utf-8")
         result = self.cli(
             engine,
             home,

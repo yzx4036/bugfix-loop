@@ -46,6 +46,7 @@ CLI 命令（全局 `--home DIR` 指定状态根目录，默认当前目录，�
 | `bugfix-loop run --task PATH [--thread-id ID] [--auto-approve] [--max-attempts N] [--out FILE]` | 跑一个任务，停在门禁或终态 |
 | `bugfix-loop resume THREAD_ID (--approve \| --reject REASON)` | 人工审批：通过 → finalize，驳回 → 回到 locate |
 | `bugfix-loop inspect THREAD_ID` | 线程摘要（status/attempts/category/review_verdict/report/artifacts/log 尾部 10 条） |
+| `bugfix-loop apply THREAD_ID [--write \| --revert]` | 对已批准线程的补丁：默认预览（校验 + dry-run），`--write` 落盘（需 `allow_write`），`--revert` 从备份清单恢复 |
 | `bugfix-loop engine` | 打印当前引擎 `{"engine": "minigraph" \| "langgraph"}` |
 
 输出：stdout 为 JSON（`indent=2`，`ensure_ascii=false`）。`run` / `resume` 的结果字段：
@@ -55,13 +56,17 @@ status, thread_id, attempts, verify_ok, category, severity,
 review_verdict, patch_files, report, artifacts
 ```
 
+`apply` 的输出字段：`thread_id, applied, dry_run, files, output`。
+
 退出码：`0` 成功执行（含 `status == "failed"` 的业务失败）；`1` 运行错误（任务/线程不存在、JSON 非法等，原因写 stderr）。
 
 状态目录（跨进程的「检查点」）：
 
 ```
-<home>/.bugfix-loop/threads/<thread_id>/state.json   # 完整状态，resume/inspect 的依据
-<home>/.bugfix-loop/threads/<thread_id>/*.md|*.diff   # repro / patch / report 等产物
+<home>/.bugfix-loop/threads/<thread_id>/state.json              # 完整状态，resume/inspect 的依据
+<home>/.bugfix-loop/threads/<thread_id>/*.md|*.diff              # repro / patch / report 等产物
+<home>/.bugfix-loop/threads/<thread_id>/backup/<apply_id>/       # apply 前的文件备份 + manifest.json
+<home>/.bugfix-loop/locks/repo-<sha256(repo)[:16]>.lock          # 仓库级 apply/revert 锁
 ```
 
 已知限制：并发 `resume` / `run` 同一线程由线程锁（`<thread_dir>/.lock`）串行化；等锁超时见 `BUGFIX_THREAD_LOCK_TIMEOUT`（默认 10 秒，超时按运行错误退出码 1）。`inspect` 是纯读，不参与加锁。跨机器共享目录（NFS 等）上的锁语义不做保证。Windows 的 `msvcrt` 锁分支已实现，但**未在 CI 验证**（CI 矩阵只跑 ubuntu/macos）。
@@ -88,5 +93,7 @@ review_verdict, patch_files, report, artifacts
 ## 安全与边界
 
 - `test_cmd` / `build_cmd` 来自任务文件，通过 shell 执行：任务文件必须来自可信来源（三锻的委派提示或你自己）。
-- 补丁只写入线程产物目录（`*.diff`），**不会自动改仓库**；`allow_write` 为预留字段，人审通过后再由外部流程应用。
+- `verify` 在一次性隔离副本里验证：先要求缺陷测试为红，应用补丁后要求测试为绿（无 `test_cmd` 或补丁前已绿 → `cannot_prove_fix`，不进人工门禁）。原仓库及 git 工作树/索引在验证前后不变。
+- 补丁**不会自动改仓库**：`apply` 只接受 `status=done` 且已批准的线程；`--write` 还需 `allow_write=true`，并在写前备份、可 `--revert` 回滚。路径逃逸、目标/父级 symlink、delete/rename/copy、mode 变更、symlink/submodule/binary 补丁一律拒绝。
 - `repo` 内的文件读取经过 `safe_repo_path` 约束，拒绝 `../` 逃逸。
+- 外部前提：`verify` 与 `apply` 需要系统 `patch`（本机实证为 Apple patch 2.0；所用参数需在 CI 平台验证）；git 工作树上的 `apply` 优先用 `git`。二者都不随包安装。

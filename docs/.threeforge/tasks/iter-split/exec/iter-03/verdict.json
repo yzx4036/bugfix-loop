@@ -1,0 +1,1 @@
+{"verdict": "no-go", "blocking": 5, "notes": "空格路径可绕过目标建模并导致不可回滚，坏备份会二次破坏仓库，解析/strip 语义不完整，且 LangGraph parity CI 确定回归。"}

@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, runtime
+from .runner import apply as apply_thread
 from .runner import inspect as inspect_thread
 from .runner import resume as resume_thread
 from .runner import run_task, validate_thread_id
@@ -71,6 +72,18 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = sub.add_parser("inspect", help="show a thread summary")
     inspect.add_argument("thread_id", type=_thread_id)
 
+    apply_cmd = sub.add_parser(
+        "apply", help="preview / write / revert an approved thread's patch"
+    )
+    apply_cmd.add_argument("thread_id", type=_thread_id)
+    apply_mode = apply_cmd.add_mutually_exclusive_group()
+    apply_mode.add_argument(
+        "--write", action="store_true", help="write the patch into the repo (needs allow_write)"
+    )
+    apply_mode.add_argument(
+        "--revert", action="store_true", help="restore the repo from the backup manifest"
+    )
+
     sub.add_parser("engine", help="print the active graph engine")
 
     return parser
@@ -101,6 +114,14 @@ def main(argv=None) -> int:
             _emit(result)
         elif args.command == "inspect":
             _emit(inspect_thread(args.thread_id, home=args.home))
+        elif args.command == "apply":
+            result = apply_thread(
+                args.thread_id,
+                home=args.home,
+                dry_run=not (args.write or args.revert),
+                revert=args.revert,
+            )
+            _emit(result)
         elif args.command == "engine":
             name, _end, _graph = runtime.resolve_engine()
             _emit({"engine": name})
