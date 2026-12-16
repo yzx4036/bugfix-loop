@@ -8,8 +8,7 @@ run can be resumed from a JSON checkpoint in a different process.
 
 from __future__ import annotations
 
-from . import nodes
-from .runtime import END, StateGraph
+from . import nodes, runtime
 from .state import BugFixState
 
 # Nodes that call the LLM go through ``_bind`` so the model is injected as
@@ -42,6 +41,7 @@ def _route_intake(state: BugFixState) -> str:
 
 def build_graph(llm):
     """Assemble and compile the bug-fix loop for a given LLM instance."""
+    _name, END, StateGraph = runtime.resolve_engine()
     graph = StateGraph(BugFixState)
     for name in _LLM_NODES:
         graph.add_node(name, _bind(getattr(nodes, name), llm))

@@ -12,11 +12,10 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import __version__, runtime
 from .runner import inspect as inspect_thread
 from .runner import resume as resume_thread
 from .runner import run_task, validate_thread_id
-from .runtime import ENGINE
 
 
 class Parser(argparse.ArgumentParser):
@@ -103,7 +102,8 @@ def main(argv=None) -> int:
         elif args.command == "inspect":
             _emit(inspect_thread(args.thread_id, home=args.home))
         elif args.command == "engine":
-            _emit({"engine": ENGINE})
+            name, _end, _graph = runtime.resolve_engine()
+            _emit({"engine": name})
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         print(f"bugfix-loop: error: {exc}", file=sys.stderr)
         return 1

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # requires-python = ">=3.10" (pyproject.toml): 3.10 is the floor.
+        # No Windows runner: tests hardcode `python3` as test_cmd
+        # (tests/test_bugfix_loop.py) and Windows is out of scope.
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Offline test baseline (1 + parity skips expected)
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -q
+
+  package:
+    name: package (wheel installs cleanly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the wheel
+        run: |
+          python3 -m pip install --upgrade pip build
+          python3 -m build
+      - name: Install the wheel into a clean venv and run it
+        run: |
+          python3 -m venv "$RUNNER_TEMP/clean-venv"
+          "$RUNNER_TEMP/clean-venv/bin/pip" install dist/*.whl
+          "$RUNNER_TEMP/clean-venv/bin/bugfix-loop" --version
+      - name: Assert the package has no runtime dependencies
+        run: |
+          # `pip show` prints "Requires:" with nothing after it (dependencies = []).
+          "$RUNNER_TEMP/clean-venv/bin/pip" show bugfix-loop | grep -Eq '^Requires: *$'
+
+  parity:
+    name: parity (langgraph extra)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install with the langgraph extra
+        run: python3 -m pip install -e ".[langgraph]"
+      - name: Engine parity (minigraph vs LangGraph)
+        run: python3 -m unittest tests.test_engine_parity -v

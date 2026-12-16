@@ -25,12 +25,17 @@ verify ─┬─(ok)─────────────────► revie
 PYTHONPATH=src python3 -m bugfix_loop run --task examples/task.example.json
 ```
 
-联网后安装 LangGraph，`runtime.py` 自动切换，无需改代码：
+联网后安装 LangGraph，默认自动切换，无需改代码；也可用 `BUGFIX_ENGINE` 强制指定引擎：
 
 ```bash
 pip install -e ".[langgraph]"
-bugfix-loop engine        # {"engine": "langgraph"}
+bugfix-loop engine                    # {"engine": "langgraph"}（已安装时）
+
+BUGFIX_ENGINE=minigraph bugfix-loop engine   # 强制零依赖引擎
+BUGFIX_ENGINE=langgraph bugfix-loop engine    # 强制 LangGraph（未安装则退出码 1）
 ```
+
+`BUGFIX_ENGINE` 只接受 `minigraph` / `langgraph`；未设置时保持自动选择（装了 LangGraph 用 LangGraph，否则降级 minigraph）。非法值或强制未安装的引擎都会以退出码 1 报错，原因写 stderr。
 
 ## 三锻集成契约
 

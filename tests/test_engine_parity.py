@@ -1,0 +1,285 @@
+"""Cross-engine parity between minigraph and the real LangGraph.
+
+Known divergences (recorded here, never normalized away)
+--------------------------------------------------------
+- Recursion limit: minigraph raises ``RuntimeError`` ("graph exceeded step
+  limit"), LangGraph raises ``GraphRecursionError``.  The parity check only
+  requires that *both* engines agree on **whether** the limit was exceeded;
+  the exception-type difference is listed here instead of being asserted
+  equal.  A one-sided exceed is a hard failure.
+
+Exactly ONE top-level test method (``test_engine_parity``) lives in this
+module so the offline baseline grows by exactly one skip (R4/R5); every
+scenario runs as a ``subTest`` inside it.
+
+    PYTHONPATH=src python3 -m unittest tests.test_engine_parity -v
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import TypedDict
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from bugfix_loop import runtime  # noqa: E402
+from bugfix_loop.runner import _RESULT_FIELDS  # noqa: E402
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+
+ENGINES = ("minigraph", "langgraph")
+
+COMPUTE_PY = '''"""Score helper with an off-by-one defect."""
+
+
+def score(records):
+    return records[0] + len(records[1:])
+'''
+
+TEST_PASS = """from src.compute import score
+
+assert score([5, 6]) == 6
+"""
+
+#: (minigraph exception type, langgraph exception type) pairs documented in
+#: the module docstring; any other difference is an undocumented divergence.
+_KNOWN_DIVERGENCES = {("RuntimeError", "GraphRecursionError")}
+
+
+class _LoopState(TypedDict):
+    n: int
+
+
+def _loop_node(state):
+    return {"n": state.get("n", 0) + 1}
+
+
+def _recursion_outcome(engine: str) -> dict:
+    """Run an always-looping graph once and classify how the limit surfaced."""
+    with mock.patch.dict(os.environ, {"BUGFIX_ENGINE": engine}):
+        _name, _end, state_graph = runtime.resolve_engine()
+    graph = state_graph(_LoopState)
+    graph.add_node("loop", _loop_node)
+    graph.add_edge("loop", "loop")
+    graph.set_entry_point("loop")
+    compiled = graph.compile()
+    try:
+        compiled.invoke({"n": 0}, config={"recursion_limit": 3})
+    except BaseException as exc:  # noqa: BLE001 - engines raise different types
+        message = str(exc)
+        exceeded = (
+            isinstance(exc, RecursionError)
+            or "recursion" in message.lower()
+            or "step limit" in message.lower()
+        )
+        return {"exceeded": exceeded, "type": type(exc).__name__}
+    return {"exceeded": False, "type": None}
+
+
+class EngineParityTests(unittest.TestCase):
+    """Same scenarios, same fixtures; results must match across engines."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "repo"
+        (self.repo / "src").mkdir(parents=True)
+        (self.repo / "tests").mkdir()
+        (self.repo / "src" / "compute.py").write_text(COMPUTE_PY, encoding="utf-8")
+        (self.repo / "tests" / "test_compute.py").write_text(TEST_PASS, encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    # -- helpers -------------------------------------------------------
+
+    def new_home(self, engine: str, scenario: str) -> Path:
+        home = self.root / "homes" / engine / scenario
+        home.mkdir(parents=True)
+        return home
+
+    def write_task(self, name: str, **overrides) -> str:
+        task = {
+            "task_id": "parity",
+            "repo": str(self.repo),
+            "bug": "IndexError in score() when records is empty",
+            "logs": (
+                "Traceback (most recent call last):\n"
+                '  File "src/compute.py", line 4, in score\n'
+                "    return records[0] + len(records[1:])\n"
+                "IndexError: list index out of range"
+            ),
+            "test_cmd": 'python3 -c "print(\'verify ok\')"',
+            "max_attempts": 3,
+            "allow_write": False,
+        }
+        task.update(overrides)
+        path = self.root / name
+        path.write_text(json.dumps(task), encoding="utf-8")
+        return str(path)
+
+    def cli(self, engine: str, home: Path, *args: str) -> dict:
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(SRC),
+            "BUGFIX_ENGINE": engine,
+            "BUGFIX_LLM_PROVIDER": "mock",
+        }
+        env.pop("BUGFIX_LLM_API_KEY", None)
+        proc = subprocess.run(
+            [sys.executable, "-m", "bugfix_loop", "--home", str(home), *args],
+            cwd=str(self.root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, f"{engine}: {proc.stderr}")
+        return json.loads(proc.stdout)
+
+    def state_of(self, home: Path, thread_id: str) -> dict:
+        path = home / ".bugfix-loop" / "threads" / thread_id / "state.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def normalized(self, state: dict) -> dict:
+        """Drop per-run fields (home/thread) and keep the CLI result contract."""
+        data = dict(state)
+        data.pop("artifacts_dir", None)
+        data.pop("thread_id", None)
+        data["artifacts"] = [Path(p).name for p in data.get("artifacts") or []]
+        return {field: data.get(field) for field in _RESULT_FIELDS}
+
+    # -- scenarios -----------------------------------------------------
+
+    def scenario_gate(self, engine: str) -> dict:
+        home = self.new_home(engine, "gate")
+        result = self.cli(engine, home, "run", "--task", self.write_task("gate.json"))
+        self.assertEqual(result["status"], "awaiting_approval")
+        return self.normalized(self.state_of(home, result["thread_id"]))
+
+    def scenario_auto_approve(self, engine: str) -> dict:
+        home = self.new_home(engine, "auto-approve")
+        result = self.cli(
+            engine,
+            home,
+            "run",
+            "--task",
+            self.write_task("auto-approve.json"),
+            "--auto-approve",
+        )
+        self.assertEqual(result["status"], "done")
+        state = self.state_of(home, result["thread_id"])
+        self.assertTrue(state.get("approved"))
+        return {**self.normalized(state), "approved": state.get("approved")}
+
+    def scenario_verify_exhausts_budget(self, engine: str) -> dict:
+        home = self.new_home(engine, "verify")
+        test_cmd = 'python3 -c "print(\'verify boom\'); import sys; sys.exit(1)"'
+        result = self.cli(
+            engine,
+            home,
+            "run",
+            "--task",
+            self.write_task("verify.json", test_cmd=test_cmd, max_attempts=2),
+        )
+        self.assertEqual(result["status"], "failed")
+        state = self.state_of(home, result["thread_id"])
+        self.assertEqual(state["attempts"], state["max_attempts"])
+        self.assertEqual(state["attempts"], 2)
+        return self.normalized(state)
+
+    def scenario_intake_invalid(self, engine: str) -> dict:
+        home = self.new_home(engine, "intake")
+        task_path = self.write_task("intake.json")
+        data = json.loads(Path(task_path).read_text(encoding="utf-8"))
+        del data["bug"]
+        Path(task_path).write_text(json.dumps(data), encoding="utf-8")
+        result = self.cli(engine, home, "run", "--task", task_path)
+        self.assertEqual(result["status"], "failed")
+        state = self.state_of(home, result["thread_id"])
+        self.assertFalse(state.get("patch"))
+        self.assertFalse(state.get("patch_files"))
+        return self.normalized(state)
+
+    def scenario_reject_then_escalate(self, engine: str) -> dict:
+        home = self.new_home(engine, "reject")
+        marker = home / "fail.marker"
+        test_cmd = (
+            "python3 -c \"import os, sys; "
+            f"sys.exit(1 if os.path.exists({str(marker)!r}) else 0)\""
+        )
+        first = self.cli(
+            engine,
+            home,
+            "run",
+            "--task",
+            self.write_task("reject.json", test_cmd=test_cmd, max_attempts=1),
+        )
+        self.assertEqual(first["status"], "awaiting_approval")
+        base_attempts = self.state_of(home, first["thread_id"])["attempts"]
+        marker.write_text("fail", encoding="utf-8")
+        result = self.cli(
+            engine,
+            home,
+            "resume",
+            first["thread_id"],
+            "--reject",
+            "parity check",
+        )
+        self.assertEqual(result["status"], "failed")
+        state = self.state_of(home, first["thread_id"])
+        self.assertEqual(state["status"], "failed")
+        self.assertGreater(state["attempts"], base_attempts)
+        return {
+            **self.normalized(state),
+            "attempts_delta": state["attempts"] - base_attempts,
+        }
+
+    # -- the single top-level test -------------------------------------
+
+    @unittest.skipUnless(runtime.HAS_LANGGRAPH, "langgraph not installed")
+    def test_engine_parity(self):
+        scenarios = (
+            ("gate", self.scenario_gate),
+            ("auto_approve", self.scenario_auto_approve),
+            ("verify_exhausts_budget", self.scenario_verify_exhausts_budget),
+            ("intake_invalid", self.scenario_intake_invalid),
+            ("reject_then_escalate", self.scenario_reject_then_escalate),
+        )
+        for name, run in scenarios:
+            with self.subTest(scenario=name):
+                results = {engine: run(engine) for engine in ENGINES}
+                self.assertEqual(
+                    results["minigraph"],
+                    results["langgraph"],
+                    f"engine divergence in scenario {name!r}",
+                )
+
+        # Recursion is asserted separately: only the "limit exceeded" boolean
+        # must agree; a documented exception-type difference is not an error.
+        outcomes = {engine: _recursion_outcome(engine) for engine in ENGINES}
+        self.assertEqual(
+            outcomes["minigraph"]["exceeded"],
+            outcomes["langgraph"]["exceeded"],
+            "one engine hit the recursion limit and the other did not",
+        )
+        self.assertTrue(outcomes["minigraph"]["exceeded"])
+        mini_type = outcomes["minigraph"]["type"]
+        lg_type = outcomes["langgraph"]["type"]
+        if mini_type != lg_type:
+            self.assertIn(
+                (mini_type, lg_type),
+                _KNOWN_DIVERGENCES,
+                "undocumented recursion exception divergence",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
