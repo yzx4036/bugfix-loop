@@ -4,7 +4,7 @@
 Steps, in order:
   1. check the Python version (>= 3.10)
   2. create or reuse a virtual environment
-  3. install the package in editable mode
+  3. install the package in editable mode (with the langgraph extra)
   4. create .env from .env.example when missing
   5. self-check the CLI (engine + --version)
   6. optionally run the offline test baseline
@@ -80,7 +80,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pip_flags = ["--quiet"] if args.quiet else []
     run([python, "-m", "pip", "install", "--upgrade", "pip", *pip_flags])
-    run([python, "-m", "pip", "install", "-e", ROOT, *pip_flags])
+    # Install the LangGraph extra by default: the project is LangGraph-first and
+    # minigraph is only the offline fallback when langgraph is not importable.
+    run([python, "-m", "pip", "install", "-e", f"{ROOT}[langgraph]", *pip_flags])
 
     env_file = ROOT / ".env"
     example = ROOT / ".env.example"
