@@ -26,6 +26,13 @@ python scripts/bootstrap.py          # macOS / Linux / Windows
 python scripts/bootstrap.py --test   # 同时跑离线测试基线
 ```
 
+外层封装（可在任意目录独立运行：目录不存在则 clone，已存在则 pull，然后 bootstrap；可单独拷到新设备）：
+
+```bash
+bash scripts/install.sh              # macOS / Linux / git-bash；可选目标目录与 bootstrap 参数：bash scripts/install.sh my-dir --test
+pwsh -File scripts/install.ps1       # Windows PowerShell；-Dest my-dir -Test -NoVenv
+```
+
 手动安装：
 
 ```bash
