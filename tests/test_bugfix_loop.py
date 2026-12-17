@@ -114,6 +114,12 @@ class _StubHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802 - http.server API
         server = self.server
+        # Drain the request body first: closing a socket with unread data
+        # makes Windows send RST instead of FIN, which surfaces as a spurious
+        # ConnectionAbortedError (10053) on the client under load.
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
         with server.counter_lock:
             server.requests += 1
             index = server.requests - 1
