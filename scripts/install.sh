@@ -25,8 +25,10 @@ fi
 
 PYTHON="${PYTHON:-}"
 if [ -z "$PYTHON" ]; then
-    if command -v python3 >/dev/null 2>&1; then PYTHON=python3
-    elif command -v python >/dev/null 2>&1; then PYTHON=python
+    # Prefer `python`: python2 is retired, so there is nothing to disambiguate.
+    # `python3` is kept only as a fallback for systems that ship no `python`.
+    if command -v python >/dev/null 2>&1; then PYTHON=python
+    elif command -v python3 >/dev/null 2>&1; then PYTHON=python3
     else echo "error: python is required" >&2; exit 1
     fi
 fi
