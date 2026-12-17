@@ -19,6 +19,19 @@ verify ─┬─(ok)─────────────────► revie
 
 ## 快速开始
 
+一键初始化（跨平台，stdlib only：创建 venv → 可编辑安装 → 生成 `.env` → CLI 自检）：
+
+```bash
+python scripts/bootstrap.py          # macOS / Linux / Windows
+python scripts/bootstrap.py --test   # 同时跑离线测试基线
+```
+
+手动安装：
+
+```bash
+pip install -e .                    # 需要 Python >= 3.10
+```
+
 离线（零依赖，minigraph 引擎）：
 
 ```bash
