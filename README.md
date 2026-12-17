@@ -33,6 +33,13 @@ bash scripts/install.sh              # macOS / Linux / git-bash；可选目标�
 pwsh -File scripts/install.ps1       # Windows PowerShell；-Dest my-dir -Test -NoVenv
 ```
 
+在已有 checkout 内初始化（不克隆、不拉取，只 bootstrap）：
+
+```bash
+bash scripts/init.sh                # macOS / Linux / git-bash；可选 --test
+pwsh -File scripts/init.ps1         # Windows PowerShell；-Test -NoVenv
+```
+
 手动安装：
 
 ```bash
