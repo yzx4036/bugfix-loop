@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "LangGraph bug-fix loop with a zero-dependency fallback engine"
 requires-python = ">=3.10"
 dependencies = []
-license = {text = "MIT"}
+license = "MIT"
 
 [project.optional-dependencies]
 langgraph = ["langgraph>=0.2"]
