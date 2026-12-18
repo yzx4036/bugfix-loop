@@ -11,9 +11,13 @@ import json
 import re
 from pathlib import Path
 
+from .adapters import get_test_adapter
 from .llm import LLM
+from .probe import debug_context
 from .state import BugFixState
 from .tools import (
+    DEFAULT_TIMEOUT,
+    archive_artifact,
     check_rel_path,
     extract_keywords,
     grep_repo,
@@ -139,12 +143,20 @@ def locate(state: BugFixState) -> dict:
         f"Grep hits:\n" + "\n".join(evidence_lines[:30]) +
         "\n\nFile snippets:\n" + "\n\n".join(snippets)[:12_000]
     )
+    artifacts_dir = state.get("artifacts_dir") or ""
+    debug_text = debug_context(artifacts_dir) if artifacts_dir else ""
+    if debug_text:
+        user += f"\n\nDebug probe dumps:\n{debug_text}"
     data = _parse_json(llm.complete(system, user, json_mode=True))
     suspects = [s for s in data.get("suspects", []) if isinstance(s, str)]
     return {
         "hypothesis": data.get("hypothesis", ""),
         "suspects": suspects or state.get("suspects", []),
-        "log": [f"locate: {len(hits)} grep hits, suspects={suspects[:3]}"],
+        "log": [
+            f"locate: {len(hits)} grep hits"
+            + (", debug dumps attached" if debug_text else "")
+            + f", suspects={suspects[:3]}"
+        ],
     }
 
 
@@ -211,12 +223,47 @@ def verify(state: BugFixState) -> dict:
     build_cmd = (state.get("build_cmd") or "").strip()
     test_cmd = (state.get("test_cmd") or "").strip()
 
+    #: Full command output is archived; only the tail goes back into state.
+    output_limit = 20_000
+    artifacts_dir = state.get("artifacts_dir")
+    manifest: list[dict] = []
+
+    def tail(text: str) -> str:
+        return text[-output_limit:]
+
+    def archive(name, data, kind="text", source=""):
+        if not artifacts_dir:
+            return
+        manifest.append(
+            archive_artifact(artifacts_dir, name, data, kind=kind, source=source)
+        )
+
+    def archive_globs(sandbox_root):
+        for pattern in state.get("artifact_globs") or []:
+            try:
+                matches = sorted(Path(sandbox_root).glob(pattern))
+            except (OSError, ValueError):
+                continue
+            for path in matches:
+                if not path.is_file():
+                    continue
+                kind = (
+                    "report"
+                    if path.suffix.lower() in {".xml", ".json"}
+                    else "file"
+                )
+                try:
+                    archive(path.name, path.read_bytes(), kind, f"glob:{pattern}")
+                except OSError:
+                    continue
+
     if not repo or not patch.strip():
         return {
             "verify_ok": False,
             "verify_output": "nothing to verify: repo or patch is empty",
             "attempts": attempts + 1,
             "log": ["verify: skipped (empty repo or patch)"],
+            "artifact_manifest": manifest,
         }
     if not test_cmd:
         # No defect test means no evidence: a patch that merely keeps a green
@@ -226,11 +273,28 @@ def verify(state: BugFixState) -> dict:
             "verify_output": "cannot prove fix: no test_cmd configured",
             "attempts": attempts + 1,
             "log": ["verify: cannot_prove_fix (no test_cmd)"],
+            "artifact_manifest": manifest,
         }
+
+    adapter_name = (state.get("adapter") or "shell").strip()
+    try:
+        test_adapter = get_test_adapter(adapter_name)
+    except ValueError as exc:
+        return {
+            "verify_ok": False,
+            "verify_output": str(exc),
+            "attempts": attempts + 1,
+            "log": [f"verify: unknown test adapter {adapter_name!r}"],
+            "artifact_manifest": manifest,
+        }
+    timeout = int(state.get("test_timeout") or DEFAULT_TIMEOUT)
+    repeat = int(state.get("repeat") or 1)
 
     repo_path = str(Path(repo).expanduser().resolve())
     try:
-        with repo_sandbox(repo_path) as sandbox:
+        with repo_sandbox(
+            repo_path, extra_ignores=tuple(state.get("ignore") or ())
+        ) as sandbox:
             sandbox_str = str(sandbox)
             # Validate every target inside the copy *before running anything*:
             # -p1-stripped header paths plus the declared patch_files.  A
@@ -243,15 +307,20 @@ def verify(state: BugFixState) -> dict:
             for rel in targets:
                 safe_repo_path(sandbox_str, rel)
 
-            code, output = run_cmd(test_cmd, cwd=sandbox_str)
+            code, output = test_adapter(
+                test_cmd, cwd=sandbox_str, timeout=timeout, max_output=None
+            )
+            archive("verify-pre-patch.log", output, source="pre-patch test")
+            archive_globs(sandbox_str)
             if code == 0:
                 return {
                     "verify_ok": False,
-                    "verify_output": output,
+                    "verify_output": tail(output),
                     "attempts": attempts + 1,
                     "log": ["verify: cannot_prove_fix (defect test is green before the patch)"],
+                    "artifact_manifest": manifest,
                 }
-            pre_code, pre_output = code, output
+            pre_code, pre_output = code, tail(output)
 
             patch_problem = patch_unavailable_reason()
             if patch_problem:
@@ -265,11 +334,13 @@ def verify(state: BugFixState) -> dict:
                         f"verify: pre-patch red (exit={pre_code})",
                         "verify: cannot_prove_fix (patch unavailable)",
                     ],
+                    "artifact_manifest": manifest,
                 }
 
             code, apply_output = run_cmd(
                 "patch -p1 --batch --forward", cwd=sandbox_str, input_text=patch
             )
+            archive("verify-patch.log", apply_output, source="patch apply")
             if code != 0:
                 return {
                     "verify_ok": False,
@@ -281,28 +352,56 @@ def verify(state: BugFixState) -> dict:
                         f"verify: pre-patch red (exit={pre_code})",
                         f"verify: patch apply failed (exit={code})",
                     ],
+                    "artifact_manifest": manifest,
                 }
 
             log = [f"verify: pre-patch red (exit={pre_code})", "verify: patch applied"]
             if build_cmd:
                 code, output = run_cmd(build_cmd, cwd=sandbox_str)
+                archive("verify-build.log", output, source="build")
                 if code != 0:
                     return {
                         "verify_ok": False,
-                        "verify_output": output,
+                        "verify_output": tail(output),
                         "attempts": attempts + 1,
                         "log": log + [f"verify: post-patch build failed (exit={code})"],
+                        "artifact_manifest": manifest,
                     }
-            code, output = run_cmd(test_cmd, cwd=sandbox_str)
-            ok = code == 0
-            log.append(
-                "verify: post-patch green" if ok else f"verify: post-patch still failing (exit={code})"
-            )
+            failures = 0
+            for iteration in range(1, repeat + 1):
+                code, output = test_adapter(
+                    test_cmd, cwd=sandbox_str, timeout=timeout, max_output=None
+                )
+                archive(
+                    f"verify-post-patch-{iteration}.log",
+                    output,
+                    source=f"post-patch test (iteration {iteration})",
+                )
+                archive_globs(sandbox_str)
+                if code != 0:
+                    failures = iteration
+                    break
+            ok = failures == 0
+            if repeat > 1:
+                note = (
+                    f"verify: post-patch green ({repeat} runs)"
+                    if ok
+                    else f"verify: post-patch still failing "
+                    f"(exit={code}, iteration {failures}/{repeat})"
+                )
+                log.append(note)
+            else:
+                log.append(
+                    "verify: post-patch green"
+                    if ok
+                    else f"verify: post-patch still failing (exit={code})"
+                )
             return {
                 "verify_ok": ok,
-                "verify_output": output,
+                "verify_output": tail(output),
                 "attempts": attempts + (0 if ok else 1),
                 "log": log,
+                "artifact_manifest": manifest,
             }
     except (OSError, ValueError) as exc:
         return {
@@ -310,6 +409,7 @@ def verify(state: BugFixState) -> dict:
             "verify_output": f"verify failed: {exc}",
             "attempts": attempts + 1,
             "log": [f"verify: unsafe or unreadable patch/repo: {exc}"],
+            "artifact_manifest": manifest,
         }
 
 

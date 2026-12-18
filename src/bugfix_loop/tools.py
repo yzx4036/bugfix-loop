@@ -7,6 +7,7 @@ throw-away repository sandbox used to verify patches in isolation.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import shutil
 import subprocess
@@ -20,6 +21,12 @@ DEFAULT_TIMEOUT = 300
 MAX_READ_BYTES = 64_000
 MAX_GREP_BYTES = 1_000_000
 SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", "Library", "Temp", "obj", "bin"}
+
+#: Project-level ignore file (one glob per line, ``#`` comments, ``dir/`` ok).
+BUGFIXIGNORE_FILENAME = ".bugfixignore"
+
+#: Always excluded from the verification sandbox, regardless of the project.
+_DEFAULT_SANDBOX_IGNORES = (".git", ".bugfix-loop", "__pycache__", "*.pyc")
 
 #: A Windows drive prefix ("C:", "c:") is never a safe relative path.
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -36,11 +43,13 @@ def run_cmd(
     cwd: str | None = None,
     timeout: int = DEFAULT_TIMEOUT,
     input_text: str | None = None,
+    max_output: int | None = 20_000,
 ) -> tuple[int, str]:
     """Run a shell command, returning (exit_code, combined_output).
 
     ``input_text`` is fed to the command on stdin (used to pipe a patch into
-    ``patch`` / ``git apply``).
+    ``patch`` / ``git apply``).  ``max_output`` keeps the tail of the output;
+    pass ``None`` for the full text (callers that archive it).
     """
     try:
         proc = subprocess.run(
@@ -55,7 +64,9 @@ def run_cmd(
             errors="replace",
         )
         output = (proc.stdout or "") + (proc.stderr or "")
-        return proc.returncode, output[-20_000:]
+        if max_output is not None:
+            output = output[-max_output:]
+        return proc.returncode, output
     except subprocess.TimeoutExpired:
         return 124, f"timeout after {timeout}s: {cmd}"
     except OSError as exc:
@@ -506,16 +517,20 @@ def check_rel_path(rel: str) -> str:
 
 
 @contextmanager
-def repo_sandbox(repo: str | Path):
+def repo_sandbox(repo: str | Path, extra_ignores=()):
     """Yield a throw-away copy of ``repo`` and always clean it up.
 
     ``.git`` is not copied (the copy is not a git worktree: verification uses
-    ``patch``), nor is the bugfix-loop state or byte-code caches.  Symlinks are
-    preserved as links; callers must reject links that point outside the copy.
+    ``patch``), nor is the bugfix-loop state or byte-code caches.  Names are
+    excluded when they match the project's ``.bugfixignore`` (globs, one per
+    line) or ``extra_ignores`` (task/config level).  Symlinks are preserved as
+    links; callers must reject links that point outside the copy.
     """
     source = Path(repo).expanduser().resolve()
     if not source.is_dir():
         raise ValueError(f"repository is not a directory: {source}")
+    patterns = [*_DEFAULT_SANDBOX_IGNORES, *load_bugfixignore(source), *extra_ignores]
+    ignore = _ignore_matcher(patterns, source)
     sandbox = Path(tempfile.mkdtemp(prefix="bugfix-sandbox-"))
     try:
         shutil.copytree(
@@ -523,11 +538,91 @@ def repo_sandbox(repo: str | Path):
             sandbox,
             symlinks=True,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".git", ".bugfix-loop", "__pycache__", "*.pyc"),
+            ignore=ignore,
         )
         yield sandbox
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def load_bugfixignore(root: str | Path) -> list[str]:
+    """Patterns from ``<root>/.bugfixignore`` (blank lines and ``#`` skipped)."""
+    path = Path(root) / BUGFIXIGNORE_FILENAME
+    if not path.is_file():
+        return []
+    patterns: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            patterns.append(line)
+    return patterns
+
+
+def _matches_ignore(name: str, patterns) -> bool:
+    """Glob match for one repo-relative path (or a bare file name).
+
+    A pattern containing ``/`` is matched against the whole relative path
+    (``logs/*.log``); any other pattern is matched against every path
+    component (``build``, ``*.log``).  ``dir/`` is treated as ``dir``.
+    """
+    path = str(name).replace("\\", "/").strip("/")
+    parts = [part for part in path.split("/") if part]
+    for pattern in patterns:
+        pattern = pattern.rstrip("/")
+        if not pattern:
+            continue
+        if "/" in pattern:
+            if fnmatch.fnmatch(path, pattern):
+                return True
+        elif any(fnmatch.fnmatch(part, pattern) for part in parts):
+            return True
+    return False
+
+
+def _ignore_matcher(patterns, root):
+    """``shutil.copytree`` ignore callback for repo-relative glob patterns."""
+    root_path = Path(root).resolve()
+
+    def _ignore(directory, names):
+        try:
+            rel_parent = Path(directory).resolve().relative_to(root_path)
+        except ValueError:  # pragma: no cover - copytree always passes children
+            rel_parent = Path()
+        return {
+            name
+            for name in names
+            if _matches_ignore((rel_parent / name).as_posix(), patterns)
+        }
+
+    return _ignore
+
+
+def archive_artifact(
+    artifacts_dir: str | Path,
+    name: str,
+    data,
+    *,
+    kind: str = "file",
+    source: str = "",
+) -> dict:
+    """Write one artifact under ``<artifacts_dir>/artifacts/`` and describe it.
+
+    ``data`` is ``bytes`` or ``str`` (UTF-8).  Colliding names get a numeric
+    suffix, so repeated archives never overwrite each other.  The returned
+    manifest entry is ``{"path", "kind", "size", "source"}``.
+    """
+    base = Path(artifacts_dir) / "artifacts"
+    base.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(name).name) or "artifact"
+    target = base / safe
+    counter = 1
+    while target.exists():
+        counter += 1
+        target = base / f"{Path(safe).stem}-{counter}{Path(safe).suffix}"
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    target.write_bytes(data)
+    return {"path": str(target), "kind": kind, "size": len(data), "source": source}
 
 
 def read_text(path: str | Path, limit: int = MAX_READ_BYTES) -> str:
@@ -540,7 +635,10 @@ def read_text(path: str | Path, limit: int = MAX_READ_BYTES) -> str:
 
 
 def grep_repo(root: str, pattern: str, limit: int = 40) -> list[dict]:
-    """Case-insensitive regex search across text files under ``root``."""
+    """Case-insensitive regex search across text files under ``root``.
+
+    ``SKIP_DIRS`` and the project's ``.bugfixignore`` globs are both honoured.
+    """
     try:
         rx = re.compile(pattern, re.IGNORECASE)
     except re.error:
@@ -548,6 +646,7 @@ def grep_repo(root: str, pattern: str, limit: int = 40) -> list[dict]:
     hits: list[dict] = []
     base = Path(root)
     base_resolved = base.resolve()
+    ignores = load_bugfixignore(base)
     for path in base.rglob("*"):
         if len(hits) >= limit:
             break
@@ -555,7 +654,10 @@ def grep_repo(root: str, pattern: str, limit: int = 40) -> list[dict]:
             continue
         # Only skip directories that are actually *below* root: SKIP_DIRS
         # must not match ancestors of the repo itself.
-        if any(part in SKIP_DIRS for part in path.relative_to(base).parts):
+        parts = path.relative_to(base).parts
+        if any(part in SKIP_DIRS for part in parts):
+            continue
+        if ignores and _matches_ignore(path.relative_to(base).as_posix(), ignores):
             continue
         # Refuse symlinks that point outside the repository.
         resolved = path.resolve()

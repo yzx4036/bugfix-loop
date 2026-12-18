@@ -21,6 +21,11 @@ class BugFixState(TypedDict, total=False):
     build_cmd: str                 # optional build command
     max_attempts: int
     allow_write: bool              # write patch files into the repo
+    adapter: str                   # test adapter name (default: shell)
+    test_timeout: int              # seconds per test command (default: tools.DEFAULT_TIMEOUT)
+    repeat: int                    # post-patch test must pass this many times in a row
+    ignore: list[str]              # extra sandbox/grep ignores (globs, project config)
+    artifact_globs: list[str]      # files matched in the sandbox are archived per run
 
     # --- runtime control ---
     phase: str                     # "fix" | "finalize" | "rework"
@@ -59,4 +64,5 @@ class BugFixState(TypedDict, total=False):
     status: str                    # running | awaiting_approval | done | failed
     report: str
     artifacts: Annotated[list[str], operator.add]   # append-only across nodes
+    artifact_manifest: Annotated[list[dict], operator.add]  # archived artifacts (path/kind/size/source)
     log: Annotated[list[str], operator.add]

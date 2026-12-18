@@ -30,7 +30,9 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from bugfix_loop import llm as llm_mod  # noqa: E402
+from bugfix_loop import adapters as adapters_mod  # noqa: E402
 from bugfix_loop import runner as runner_mod  # noqa: E402
+from bugfix_loop import tools as tools_mod  # noqa: E402
 from bugfix_loop.llm import (  # noqa: E402
     AnthropicLLM,
     LLMPermanentError,
@@ -350,6 +352,236 @@ class BugFixLoopTests(unittest.TestCase):
         state_file = self.home / ".bugfix-loop" / "threads" / result["thread_id"] / "state.json"
         self.assertTrue(state_file.is_file())
 
+    # -- iteration 05: state schema versioning -------------------------
+
+    def _write_raw_state(self, thread_id, state):
+        path = runner_mod.state_path(self.home, thread_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+    def test_legacy_state_without_version_is_migrated(self):
+        self._write_raw_state("legacy", {"status": "done", "log": []})
+        state = load_state(self.home, "legacy")
+        self.assertEqual(state["schema_version"], runner_mod.STATE_SCHEMA_VERSION)
+
+    def test_newer_state_version_is_rejected(self):
+        future = runner_mod.STATE_SCHEMA_VERSION + 1
+        self._write_raw_state("future", {"schema_version": future})
+        with self.assertRaises(ValueError) as raised:
+            load_state(self.home, "future")
+        self.assertIn(str(future), str(raised.exception))
+        self.assertIn(str(runner_mod.STATE_SCHEMA_VERSION), str(raised.exception))
+
+    def test_invalid_state_version_is_rejected(self):
+        for bad in (0, -1, "2", True):
+            with self.subTest(bad=bad):
+                self._write_raw_state("bad", {"schema_version": bad})
+                with self.assertRaises(ValueError):
+                    load_state(self.home, "bad")
+
+    def test_migration_steps_run_in_order(self):
+        self._write_raw_state("mig", {"schema_version": 1, "trace": []})
+        calls = []
+
+        def step_one(state):
+            calls.append(1)
+            return {**state, "trace": [*state["trace"], "one"]}
+
+        def step_two(state):
+            calls.append(2)
+            return {**state, "trace": [*state["trace"], "two"]}
+
+        with mock.patch.object(runner_mod, "STATE_SCHEMA_VERSION", 3), \
+                mock.patch.dict(runner_mod._STATE_MIGRATIONS, {1: step_one, 2: step_two}):
+            state = load_state(self.home, "mig")
+        self.assertEqual(calls, [1, 2])
+        self.assertEqual(state["trace"], ["one", "two"])
+        self.assertEqual(state["schema_version"], 3)
+
+    def test_missing_migration_step_is_an_error(self):
+        self._write_raw_state("gap", {"schema_version": 1})
+        with mock.patch.object(runner_mod, "STATE_SCHEMA_VERSION", 2):
+            with self.assertRaises(ValueError) as raised:
+                load_state(self.home, "gap")
+        self.assertIn("no migration step", str(raised.exception))
+
+    def test_save_state_stamps_version(self):
+        runner_mod.save_state(self.home, "stamped", {"status": "running"})
+        raw = json.loads(
+            runner_mod.state_path(self.home, "stamped").read_text(encoding="utf-8")
+        )
+        self.assertEqual(raw["schema_version"], runner_mod.STATE_SCHEMA_VERSION)
+
+    # -- iteration 05: adapters, sandbox ignores, timeout, repeat -------
+
+    def test_bugfixignore_excludes_from_sandbox(self):
+        (self.repo / "build").mkdir()
+        (self.repo / "build" / "junk.bin").write_text("x", encoding="utf-8")
+        (self.repo / "keep.log").write_text("x", encoding="utf-8")
+        (self.repo / ".bugfixignore").write_text(
+            "# comment\nbuild/\n*.log\n", encoding="utf-8"
+        )
+        with tools_mod.repo_sandbox(self.repo) as sandbox:
+            self.assertFalse((sandbox / "build").exists())
+            self.assertFalse((sandbox / "keep.log").exists())
+            self.assertTrue((sandbox / "src" / "compute.py").exists())
+
+    def test_sandbox_without_bugfixignore_keeps_dirs(self):
+        (self.repo / "build").mkdir()
+        (self.repo / "build" / "junk.bin").write_text("x", encoding="utf-8")
+        with tools_mod.repo_sandbox(self.repo) as sandbox:
+            self.assertTrue((sandbox / "build" / "junk.bin").exists())
+
+    def test_grep_repo_honours_bugfixignore(self):
+        (self.repo / "generated").mkdir()
+        (self.repo / "generated" / "gen.py").write_text("NEEDLE = 1\n", encoding="utf-8")
+        (self.repo / "src" / "compute.py").write_text("NEEDLE = 2\n", encoding="utf-8")
+        before = {Path(hit["file"]).as_posix() for hit in tools_mod.grep_repo(self.repo, "NEEDLE")}
+        self.assertIn("generated/gen.py", before)
+        (self.repo / ".bugfixignore").write_text("generated\n", encoding="utf-8")
+        after = {Path(hit["file"]).as_posix() for hit in tools_mod.grep_repo(self.repo, "NEEDLE")}
+        self.assertEqual(after, {"src/compute.py"})
+
+    def test_bugfixignore_matches_directory_globs(self):
+        (self.repo / "logs").mkdir()
+        (self.repo / "logs" / "a.log").write_text("x", encoding="utf-8")
+        (self.repo / "logs" / "keep.txt").write_text("x", encoding="utf-8")
+        (self.repo / ".bugfixignore").write_text("logs/*.log\n", encoding="utf-8")
+        with tools_mod.repo_sandbox(self.repo) as sandbox:
+            self.assertFalse((sandbox / "logs" / "a.log").exists())
+            self.assertTrue((sandbox / "logs" / "keep.txt").exists())
+
+    @requires_patch
+    def test_test_timeout_is_enforced(self):
+        task = self.write_task(
+            test_cmd=f'"{sys.executable}" -c "import time; time.sleep(5)"',
+            test_timeout=1,
+            max_attempts=1,
+        )
+        result = run_task(task, home=self.home, llm=self.llm)
+        self.assertEqual(result["status"], "failed")
+        state = self.thread_state(result["thread_id"])
+        self.assertIn("timeout after 1s", state.get("verify_output") or "")
+
+    @requires_patch
+    def test_repeat_requires_consecutive_green(self):
+        (self.repo / "flaky.py").write_text(
+            "import pathlib, sys\n"
+            "p = pathlib.Path('count.txt')\n"
+            "n = int(p.read_text()) if p.exists() else 0\n"
+            "p.write_text(str(n + 1))\n"
+            "sys.exit(1 if (n + 1) % 2 == 1 else 0)\n",
+            encoding="utf-8",
+        )
+        test_cmd = f'"{sys.executable}" flaky.py'
+        # odd run = red, even run = green: pre-patch(1) red, post-patch(2) green,
+        # post-patch(3) red -> repeat=2 must fail on the second iteration.
+        result = run_task(
+            self.write_task(test_cmd=test_cmd, repeat=2, max_attempts=1),
+            home=self.home,
+            llm=self.llm,
+        )
+        self.assertEqual(result["status"], "failed")
+        state = self.thread_state(result["thread_id"])
+        self.assertTrue(
+            any("iteration 2/2" in line for line in state.get("log") or []),
+            state.get("log"),
+        )
+        # Control: one run is enough when repeat is unset.
+        control = run_task(
+            self.write_task(test_cmd=test_cmd, max_attempts=1),
+            home=self.home,
+            llm=self.llm,
+        )
+        self.assertEqual(control["status"], "awaiting_approval")
+
+    def test_project_config_fills_defaults_and_task_wins(self):
+        if sys.version_info < (3, 11):
+            self.skipTest("TOML config needs Python 3.11+")
+        (self.repo / ".bugfix-loop.toml").write_text(
+            "[test]\nrepeat = 2\ntimeout = 600\nignore = [\"Library\"]\n",
+            encoding="utf-8",
+        )
+        config = runner_mod.load_project_config(self.repo)
+        self.assertEqual(
+            config,
+            {"repeat": 2, "test_timeout": 600, "ignore": ["Library"]},
+        )
+        merged = runner_mod._apply_project_config({"repeat": 1}, config)
+        self.assertEqual(merged["repeat"], 1)          # task field wins
+        self.assertEqual(merged["test_timeout"], 600)  # config fills the gap
+
+    def test_adapter_registry(self):
+        calls = []
+
+        def fake(cmd, *, cwd, timeout, max_output=20_000):
+            calls.append((cmd, cwd, timeout))
+            return 0, "ok"
+
+        adapters_mod.register_test_adapter("fake-test", fake)
+        try:
+            self.assertIs(adapters_mod.get_test_adapter("fake-test"), fake)
+            self.assertIn("fake-test", adapters_mod.adapter_names())
+        finally:
+            adapters_mod._ADAPTERS.pop("fake-test", None)
+        with self.assertRaises(ValueError) as raised:
+            adapters_mod.get_test_adapter("nope")
+        self.assertIn("registered", str(raised.exception))
+
+    @requires_patch
+    def test_unknown_adapter_fails_verify(self):
+        result = run_task(
+            self.write_task(adapter="nope", max_attempts=1),
+            home=self.home,
+            llm=self.llm,
+        )
+        self.assertEqual(result["status"], "failed")
+        state = self.thread_state(result["thread_id"])
+        self.assertTrue(
+            any("unknown test adapter" in line for line in state.get("log") or []),
+            state.get("log"),
+        )
+
+    @requires_patch
+    def test_artifacts_archived_and_manifest_in_inspect(self):
+        (self.repo / "emit.py").write_text(
+            "import pathlib, sys\n"
+            "pathlib.Path('results.xml').write_text('<testsuite/>')\n"
+            "print('x' * 30000)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        task = self.write_task(
+            test_cmd=f'"{sys.executable}" emit.py',
+            artifact_globs=["results.xml"],
+            max_attempts=1,
+        )
+        result = run_task(task, home=self.home, llm=self.llm)
+        self.assertEqual(result["status"], "failed")
+        state = self.thread_state(result["thread_id"])
+        manifest = state.get("artifact_manifest") or []
+        kinds = {entry["kind"] for entry in manifest}
+        self.assertIn("text", kinds)
+        self.assertIn("report", kinds)
+        big = [entry for entry in manifest if entry["size"] > 20_000]
+        self.assertTrue(big, manifest)
+        self.assertTrue(Path(big[0]["path"]).is_file())
+        self.assertGreater(Path(big[0]["path"]).stat().st_size, 20_000)
+        self.assertLessEqual(len(state.get("verify_output") or ""), 20_000)
+        summary = inspect_thread(result["thread_id"], home=self.home)
+        self.assertEqual(
+            [entry["path"] for entry in summary["artifact_manifest"]],
+            [entry["path"] for entry in manifest],
+        )
+
+    def test_task_numeric_fields_are_validated(self):
+        from bugfix_loop.runner import load_task
+
+        for field, bad in (("test_timeout", 0), ("repeat", -1), ("repeat", True)):
+            with self.subTest(field=field, bad=bad):
+                with self.assertRaises(ValueError):
+                    load_task(self.write_task(**{field: bad}))
+
     @requires_patch
     def test_approve_finalizes(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
@@ -574,6 +806,7 @@ class BugFixLoopTests(unittest.TestCase):
                 "review_verdict",
                 "report",
                 "artifacts",
+                "artifact_manifest",
                 "log",
             },
         )

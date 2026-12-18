@@ -38,6 +38,14 @@ from .tools import (
 
 THREADS_DIRNAME = ".bugfix-loop"
 
+#: Version of the on-disk ``state.json`` schema.  Threads written before the
+#: field existed are treated as version 1.  Bump this whenever a persisted
+#: field changes shape and register a migration step below.
+STATE_SCHEMA_VERSION = 1
+
+#: Migration steps keyed by the version they upgrade *from* (v -> v + 1).
+_STATE_MIGRATIONS: dict[int, object] = {}
+
 #: thread ids become directory names: path-safe characters only, no ``..``.
 THREAD_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
 THREAD_ID_MAX_LEN = 60
@@ -67,7 +75,10 @@ _RESULT_FIELDS = (
 )
 
 #: Task fields that must be strings when present.
-_STR_TASK_FIELDS = ("bug", "repo", "test_cmd", "build_cmd")
+_STR_TASK_FIELDS = ("bug", "repo", "test_cmd", "build_cmd", "adapter")
+
+#: Optional project-level config (task fields always win over it).
+PROJECT_CONFIG_FILENAME = ".bugfix-loop.toml"
 
 
 # --------------------------------------------------------------------------- #
@@ -355,6 +366,71 @@ def _check_task_types(data: dict) -> None:
         raise ValueError(
             f"task field 'allow_write' must be a bool, got {data.get('allow_write')!r}"
         )
+    for key in ("test_timeout", "repeat"):
+        if key in data:
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"task field {key!r} must be an int >= 1, got {value!r}")
+    for key in ("ignore", "artifact_globs"):
+        value = data.get(key)
+        if value is not None and (
+            not isinstance(value, list)
+            or not all(isinstance(item, str) for item in value)
+        ):
+            raise ValueError(
+                f"task field {key!r} must be a list of strings, got {value!r}"
+            )
+
+
+def load_project_config(repo: str | Path) -> dict:
+    """Read ``<repo>/.bugfix-loop.toml`` into task-field-shaped defaults.
+
+    Recognised keys (all optional)::
+
+        [test]
+        timeout = 600        # -> test_timeout
+        repeat = 3           # -> repeat
+        adapter = "shell"    # -> adapter
+        ignore = ["Library", "Temp"]  # -> ignore
+
+    Task fields always win over these defaults.  On Python 3.10 (no
+    ``tomllib``) the config is skipped with a stderr warning instead of
+    failing the run.
+    """
+    path = Path(repo).expanduser() / PROJECT_CONFIG_FILENAME
+    if not path.is_file():
+        return {}
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10: no stdlib TOML parser
+        print(
+            f"bugfix-loop: warning: {PROJECT_CONFIG_FILENAME} ignored "
+            "(TOML config needs Python 3.11+)",
+            file=sys.stderr,
+        )
+        return {}
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+    test = data.get("test") or {}
+    if not isinstance(test, dict):
+        raise ValueError(f"{path}: [test] must be a table")
+    config: dict = {}
+    for key, field in (("timeout", "test_timeout"), ("repeat", "repeat"), ("adapter", "adapter")):
+        if key in test:
+            config[field] = test[key]
+    if "ignore" in test:
+        config["ignore"] = test["ignore"]
+    return config
+
+
+def _apply_project_config(task: dict, config: dict) -> dict:
+    """Fill task fields from project config (explicit task fields win)."""
+    merged = dict(task)
+    for key, value in config.items():
+        merged.setdefault(key, value)
+    return merged
 
 
 def load_task(path: str | Path) -> dict:
@@ -418,6 +494,7 @@ def save_state(home: str | Path, thread_id: str, state: dict) -> Path:
         if not _json_safe(value):
             raise ValueError(f"state field {key!r} is not JSON-serialisable")
         clean[key] = value
+    clean["schema_version"] = STATE_SCHEMA_VERSION
     path = state_path(home, thread_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -440,7 +517,42 @@ def load_state(home: str | Path, thread_id: str) -> dict:
     path = state_path(home, thread_id)
     if not path.is_file():
         raise _thread_not_found(home, thread_id)
-    return json.loads(path.read_text(encoding="utf-8"))
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError(f"thread {thread_id!r} state is not a JSON object: {path}")
+    return migrate_state(state, thread_id)
+
+
+def migrate_state(state: dict, thread_id: str = "?") -> dict:
+    """Upgrade ``state`` to :data:`STATE_SCHEMA_VERSION`, or refuse loudly.
+
+    A missing version means a legacy thread (version 1).  Newer versions are
+    rejected instead of being silently misread, and every downgrade step must
+    exist in ``_STATE_MIGRATIONS``.
+    """
+    version = state.get("schema_version", 1)
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ValueError(
+            f"thread {thread_id!r} has an invalid schema_version: {version!r}"
+        )
+    if version > STATE_SCHEMA_VERSION:
+        raise ValueError(
+            f"thread {thread_id!r} was written by a newer bugfix-loop "
+            f"(schema_version={version}, this build supports up to "
+            f"{STATE_SCHEMA_VERSION}); upgrade the CLI to open it"
+        )
+    migrated = dict(state)
+    while version < STATE_SCHEMA_VERSION:
+        step = _STATE_MIGRATIONS.get(version)
+        if step is None:
+            raise ValueError(
+                f"thread {thread_id!r} has schema_version={version} but no "
+                f"migration step to {version + 1} is registered"
+            )
+        migrated = step(migrated)
+        version += 1
+    migrated["schema_version"] = STATE_SCHEMA_VERSION
+    return migrated
 
 
 # --------------------------------------------------------------------------- #
@@ -482,6 +594,8 @@ def run_task(
 ) -> dict:
     """Run one task to a terminal state (or the human gate) and persist it."""
     task = load_task(task_path)
+    task = _apply_project_config(task, load_project_config(task.get("repo") or "."))
+    _check_task_types(task)
     if max_attempts is not None:
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
             raise ValueError(f"max_attempts must be an int >= 1, got {max_attempts!r}")
@@ -589,6 +703,7 @@ def inspect(thread_id: str, home: str | Path = ".") -> dict:
         "review_verdict": state.get("review_verdict"),
         "report": state.get("report"),
         "artifacts": state.get("artifacts"),
+        "artifact_manifest": state.get("artifact_manifest") or [],
         "log": log[-10:],
     }
 

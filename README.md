@@ -87,7 +87,7 @@ CLI 命令（全局 `--home DIR` 指定状态根目录，默认当前目录，�
 |------|------|
 | `bugfix-loop run --task PATH [--thread-id ID] [--auto-approve] [--max-attempts N] [--out FILE]` | 跑一个任务，停在门禁或终态 |
 | `bugfix-loop resume THREAD_ID (--approve \| --reject REASON)` | 人工审批：通过 → finalize，驳回 → 回到 locate |
-| `bugfix-loop inspect THREAD_ID` | 线程摘要（status/attempts/category/review_verdict/report/artifacts/log 尾部 10 条） |
+| `bugfix-loop inspect THREAD_ID` | 线程摘要（status/attempts/category/review_verdict/report/artifacts/artifact_manifest/log 尾部 10 条） |
 | `bugfix-loop apply THREAD_ID [--write \| --revert]` | 对已批准线程的补丁：默认预览（校验 + dry-run），`--write` 落盘（需 `allow_write`），`--revert` 从备份清单恢复 |
 | `bugfix-loop engine` | 打印当前引擎 `{"engine": "minigraph" \| "langgraph"}` |
 
@@ -112,6 +112,30 @@ review_verdict, patch_files, report, artifacts
 ```
 
 已知限制：并发 `resume` / `run` 同一线程由线程锁（`<thread_dir>/.lock`）串行化；等锁超时见 `BUGFIX_THREAD_LOCK_TIMEOUT`（默认 10 秒，超时按运行错误退出码 1）。`inspect` 是纯读，不参与加锁。跨机器共享目录（NFS 等）上的锁语义不做保证。Windows 的 `msvcrt` 锁分支由 `windows-latest` CI 真跑（Python 3.12）；被持有的锁文件在 Windows 上无法删除，空线程目录清理是 best-effort。
+
+## 任务字段与项目配置
+
+`task.json` 除 `task_id / repo / bug / logs / test_cmd / build_cmd / max_attempts / allow_write` 外，还支持：
+
+| 字段 | 说明 |
+|------|------|
+| `adapter` | 测试执行 adapter 名（默认 `shell`；引擎/浏览器/设备 adapter 由后续迭代注册） |
+| `test_timeout` | 单次测试命令超时秒数（默认 300） |
+| `repeat` | 打补丁后测试需连续通过 N 次才算绿（默认 1；任一失败即红） |
+| `ignore` | 额外沙箱/搜索排除 glob（与 `.bugfixignore` 合并） |
+| `artifact_globs` | 每次测试后在沙箱内匹配这些 glob 的文件，归档到线程 `artifacts/`（日志/XML 报告/trace/截图），manifest 见 `inspect` 的 `artifact_manifest` |
+
+项目级默认值写在仓库根的 `.bugfix-loop.toml`（任务字段优先；TOML 需要 Python 3.11+）：
+
+```toml
+[test]
+timeout = 600
+repeat = 3
+adapter = "shell"
+ignore = ["Library", "Temp", "node_modules"]
+```
+
+`.bugfixignore`：一行一个 glob（`#` 注释，`dir/` 等价 `dir`），同时作用于 verify 沙箱复制与 locate 的仓库搜索。
 
 ## LLM 配置
 
