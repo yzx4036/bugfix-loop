@@ -91,6 +91,13 @@ class NullDebugAdapter(DebugAdapter):
 
 _ADAPTERS: dict[str, type[DebugAdapter]] = {"null": NullDebugAdapter}
 
+#: Adapters whose module registers itself on import (keeps optional
+#: dependencies -- websocket-client, uloop -- out of the core import path).
+_LAZY_ADAPTER_MODULES = {
+    "cdp": "bugfix_loop.cdp",
+    "uloop-unity": "bugfix_loop.uloop",
+}
+
 
 def register_debug_adapter(name: str, adapter_cls: type[DebugAdapter]) -> None:
     """Register a debug adapter class under ``name``."""
@@ -106,10 +113,22 @@ def get_debug_adapter(name: str = "null") -> DebugAdapter:
     try:
         adapter_cls = _ADAPTERS[name]
     except KeyError:
-        known = ", ".join(sorted(_ADAPTERS))
-        raise ValueError(
-            f"unknown debug adapter: {name!r} (registered: {known})"
-        ) from None
+        module_name = _LAZY_ADAPTER_MODULES.get(name)
+        if module_name:
+            import importlib
+
+            try:
+                importlib.import_module(module_name)  # registers itself
+            except ImportError:
+                pass
+            adapter_cls = _ADAPTERS.get(name)
+        else:
+            adapter_cls = None
+        if adapter_cls is None:
+            known = ", ".join(sorted(_ADAPTERS))
+            raise ValueError(
+                f"unknown debug adapter: {name!r} (registered: {known})"
+            ) from None
     return adapter_cls()
 
 

@@ -12,6 +12,7 @@ license = "MIT"
 
 [project.optional-dependencies]
 langgraph = ["langgraph>=0.2"]
+cdp = ["websocket-client>=1.7"]
 
 [project.scripts]
 bugfix-loop = "bugfix_loop.cli:main"
