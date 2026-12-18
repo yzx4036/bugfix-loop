@@ -93,3 +93,37 @@ Track D 文档:      #17（末轮）
 | #21 | 端到端与交付（#17 + 全系统） | iter-08 收口 |
 
 规则：每轮出轮前，对应验收票必须全绿并附「命令 + 实际输出」证据；不允许以删除判据的方式过门。
+
+## 8. 进度与重排（2026-12-19）
+
+### 8.1 已实现（代码 + 离线测试全绿，190 tests OK）
+
+| 票 | 状态 | 说明 |
+|----|------|------|
+| #7 | ✅ 完成 | schema 版本化与迁移 |
+| #8 | ✅ 完成 | adapter 框架、`.bugfixignore`、`test_timeout`、`repeat`、`.bugfix-loop.toml` |
+| #9 | ✅ 完成 | 产物归档 + inspect manifest |
+| #10 | 🟡 已实现 | `playwright` adapter + fake 测试；真实浏览器验收未跑 |
+| #11 | 🟡 已实现 | `godot-headless` adapter；真实 Godot 验收未跑 |
+| #12 | 🟡 部分 | `unity-batchmode` adapter 完成；编辑器内 Play Mode 与沙箱模型冲突，归入调试/人工验证 |
+| #13 | 🟡 已实现 | `hdc`/`adb` adapter + 机器级设备锁；hdc 真机冒烟通过 |
+| #14 | ✅ 完成 | probe 框架、dump schema、locate 集成、VS Code 配置生成 |
+| #15 | ✅ 完成 | DAP 客户端 + DAP adapter；CDP 客户端 + adapter（`cdp` extra，websocket-client），已对真实 Node inspector 验证 |
+| #16 | ✅ 完成 | uloop 调试 adapter（pause-point / step / watch / 栈 / 日志归档） |
+| #17 | ✅ 完成 | `docs/adapters.md`（adapter 开发、引擎接入、IDE 边界）+ README 链接 |
+| #22 | ⬜ 新建 | 微信开发者工具 CLI（小程序 automator / 小游戏 log 探针） |
+
+### 8.2 剩余 backlog
+
+1. #22 微信开发者工具接入
+2. #18-#21 验收实跑：需要真实环境（Unity 编辑器、设备、浏览器、引擎）
+
+### 8.3 重排（iter-09 ~ iter-10）
+
+| 迭代 | 主题 | 票 | 出轮判据 |
+|------|------|----|----------|
+| iter-09 | 微信开发者工具 | #22（先小程序 automator，再小游戏 log 探针） | #22 验收要点 |
+| iter-10 | 验收实跑 | #18 #19 #20 #21（按真实环境能力） | 对应验收票全绿或明确记录环境缺失 |
+
+依赖：iter-09 独立；iter-10 依赖 adapter 定稿（已完成）与真实环境。
+

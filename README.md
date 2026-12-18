@@ -151,6 +151,8 @@ ignore = ["Library", "Temp", "node_modules"]
 
 设备锁默认位于 `%PROGRAMDATA%\bugfix-loop\device-locks`（不可写时退回系统临时目录），可用 `BUGFIX_DEVICE_LOCK_DIR` 覆盖，跨项目生效。
 
+adapter 的开发与引擎接入（含调试探针、IDE 边界）见 `docs/adapters.md`。
+
 ## LLM 配置
 
 `llm.py` 按环境变量 > `.env` > 默认值解析。默认无 key 时用 `mock`（确定性离线输出，测试与演示用）。
