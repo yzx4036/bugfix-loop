@@ -27,6 +27,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from bugfix_loop import cli, nodes, runner as runner_mod, tools  # noqa: E402
+from bugfix_loop import adapters as adapters_mod  # noqa: E402
 from bugfix_loop.tools import (  # noqa: E402
     check_rel_path,
     parse_patch,
@@ -386,15 +387,17 @@ class VerifySandboxTests(unittest.TestCase):
         empty_bin = self.root / "empty-bin"
         empty_bin.mkdir()
         calls = []
-        real_run = nodes.run_cmd
+        real_run = tools.run_cmd
 
-        def recording(cmd, *args, **kwargs):
+        def recording(cmd, *, cwd, timeout, max_output=20_000):
             calls.append(cmd)
-            return real_run(cmd, *args, **kwargs)
+            return real_run(cmd, cwd=cwd, timeout=timeout, max_output=max_output)
 
         # PATH masking (not a mock): `patch` really is unresolvable here.
+        # The shell adapter is swapped in the registry: that is the seam
+        # verify() resolves its test command through.
         with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}), \
-                mock.patch.object(nodes, "run_cmd", side_effect=recording):
+                mock.patch.dict(adapters_mod._ADAPTERS, {"shell": recording}):
             result = self.verify_state()
         self.assertFalse(result["verify_ok"])
         self.assertEqual(result["attempts"], 1)

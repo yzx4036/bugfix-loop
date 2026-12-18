@@ -85,6 +85,8 @@ _KNOWN_DIVERGENCES = {("RuntimeError", "GraphRecursionError")}
 
 #: Transient sandbox path embedded in verify output / escalate reports.
 _SANDBOX_PATH_RE = re.compile(r"bugfix-sandbox-[A-Za-z0-9_.-]+")
+#: unittest prints wall-clock timings that differ between two engine runs.
+_TIMING_RE = re.compile(r"(?m)^(Ran \d+ tests? in )\d+(?:\.\d+)?s$")
 
 
 class _LoopState(TypedDict):
@@ -186,11 +188,12 @@ class EngineParityTests(unittest.TestCase):
         """Drop per-run fields and keep the CLI result contract.
 
         ``verify_output`` (embedded in the escalate report) contains the
-        random ``bugfix-sandbox-*`` path of the throw-away verification copy;
-        it is scrubbed so the two engines can be compared field by field.
+        random ``bugfix-sandbox-*`` path of the throw-away verification copy
+        and subprocess timings; both are scrubbed so the two engines can be
+        compared field by field.
         """
         data = {
-            key: _SANDBOX_PATH_RE.sub("bugfix-sandbox-<tmp>", value)
+            key: _TIMING_RE.sub(r"\1<t>s", _SANDBOX_PATH_RE.sub("bugfix-sandbox-<tmp>", value))
             if isinstance(value, str)
             else value
             for key, value in state.items()
@@ -286,6 +289,13 @@ class EngineParityTests(unittest.TestCase):
         }
 
     # -- the single top-level test -------------------------------------
+
+    def test_timing_normalisation_only_touches_unittest_timings(self):
+        text = "Ran 2 tests in 0.001s\ncompleted in 3s\napp output: Ran 2 tests in 3s"
+        self.assertEqual(
+            _TIMING_RE.sub(r"\1<t>s", text),
+            "Ran 2 tests in <t>s\ncompleted in 3s\napp output: Ran 2 tests in 3s",
+        )
 
     @unittest.skipUnless(runtime.HAS_LANGGRAPH, "langgraph not installed")
     @requires_patch
