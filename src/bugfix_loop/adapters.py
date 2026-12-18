@@ -35,6 +35,10 @@ TestAdapter = Callable[..., "tuple[int, str]"]
 
 _ADAPTERS: dict[str, TestAdapter] = {}
 
+#: Adapters whose module registers itself on import (keeps optional
+#: dependencies out of the core import path).
+_LAZY_TEST_ADAPTER_MODULES = {"wechat-devtools": "bugfix_loop.wechat"}
+
 
 def register_test_adapter(name: str, adapter: TestAdapter) -> None:
     """Register (or replace) an adapter under ``name``."""
@@ -50,6 +54,16 @@ def get_test_adapter(name: str) -> TestAdapter:
     try:
         return _ADAPTERS[name]
     except KeyError:
+        module_name = _LAZY_TEST_ADAPTER_MODULES.get(name)
+        if module_name:
+            import importlib
+
+            try:
+                importlib.import_module(module_name)  # registers itself
+            except ImportError:
+                pass
+            if name in _ADAPTERS:
+                return _ADAPTERS[name]
         known = ", ".join(sorted(_ADAPTERS)) or "<none>"
         raise ValueError(
             f"unknown test adapter: {name!r} (registered: {known})"
