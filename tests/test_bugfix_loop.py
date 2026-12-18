@@ -30,6 +30,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from bugfix_loop import llm as llm_mod  # noqa: E402
+from loop_graph_core import llm as _lg_llm  # noqa: E402
 from bugfix_loop import adapters as adapters_mod  # noqa: E402
 from bugfix_loop import runner as runner_mod  # noqa: E402
 from bugfix_loop import tools as tools_mod  # noqa: E402
@@ -1241,7 +1242,7 @@ class BugFixLoopTests(unittest.TestCase):
         state = self._single_thread_state()
         self.assertEqual(state["status"], "failed")
         self.assertTrue(
-            any("unknown BUGFIX_LLM_PROVIDER" in line for line in state["log"])
+            any("BUGFIX_LLM_PROVIDER" in line for line in state["log"])
         )
 
     def test_http_401_snapshot_and_exit_1(self):
@@ -1256,7 +1257,7 @@ class BugFixLoopTests(unittest.TestCase):
             )
             stdout, stderr = io.StringIO(), io.StringIO()
             with mock.patch.object(runner_mod, "get_llm", return_value=llm), \
-                    mock.patch.object(llm_mod, "_sleep", lambda _delay: None), \
+                    mock.patch.object(_lg_llm, "_sleep", lambda _delay: None), \
                     contextlib.redirect_stdout(stdout), \
                     contextlib.redirect_stderr(stderr):
                 code = cli.main(
@@ -1319,7 +1320,7 @@ class BugFixLoopTests(unittest.TestCase):
                 [{"status": 500, "body": "boom"}, {"status": 200, "body": ok_body}]
             ) as (server, base):
                 sleeps = []
-                with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                     if provider == "openai":
                         llm = self._openai_llm(base)
                     else:
@@ -1339,7 +1340,7 @@ class BugFixLoopTests(unittest.TestCase):
             ]
         ) as (server, base):
             sleeps = []
-            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+            with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                 self.assertEqual(self._openai_llm(base).complete("s", "u"), "ok")
             self.assertEqual(server.requests, 2)
             self.assertEqual(sleeps, [0.0])
@@ -1347,7 +1348,7 @@ class BugFixLoopTests(unittest.TestCase):
     def test_401_fails_fast_without_retry(self):
         with stub_llm_server([{"status": 401, "body": "nope"}]) as (server, base):
             sleeps = []
-            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+            with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                 with self.assertRaises(LLMPermanentError) as raised:
                     self._openai_llm(base).complete("s", "u")
             self.assertEqual(server.requests, 1)
@@ -1363,7 +1364,7 @@ class BugFixLoopTests(unittest.TestCase):
             base,
         ):
             sleeps = []
-            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+            with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                 llm = OpenAICompatLLM(
                     base_url=base + "/v1", api_key="k", model="m", timeout=0.05
                 )
@@ -1376,7 +1377,7 @@ class BugFixLoopTests(unittest.TestCase):
     def test_invalid_json_response_is_not_retried(self):
         with stub_llm_server([{"status": 200, "body": "not-json"}]) as (server, base):
             sleeps = []
-            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+            with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                 with self.assertRaises(LLMResponseError):
                     self._openai_llm(base).complete("s", "u")
             self.assertEqual(server.requests, 1)
@@ -1387,7 +1388,7 @@ class BugFixLoopTests(unittest.TestCase):
             os.environ, {"BUGFIX_LLM_MAX_RETRIES": "0"}
         ), stub_llm_server([{"status": 500, "body": "boom"}]) as (server, base):
             sleeps = []
-            with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+            with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                 with self.assertRaises(LLMTransientError) as raised:
                     self._openai_llm(base).complete("s", "u")
             self.assertEqual(server.requests, 1)
@@ -1417,7 +1418,7 @@ class BugFixLoopTests(unittest.TestCase):
                     [{"status": 200, "body": body}]
                 ) as (server, base):
                     sleeps = []
-                    with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                    with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                         if provider == "openai":
                             llm = self._openai_llm(base)
                         else:
@@ -1440,7 +1441,7 @@ class BugFixLoopTests(unittest.TestCase):
                 [{"status": status, "body": "boom"}, {"status": 200, "body": ok_body}]
             ) as (server, base):
                 sleeps = []
-                with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                     self.assertEqual(self._openai_llm(base).complete("s", "u"), "ok")
                 self.assertEqual(server.requests, 2)
                 self.assertEqual(len(sleeps), 1)
@@ -1451,7 +1452,7 @@ class BugFixLoopTests(unittest.TestCase):
                 [{"status": status, "body": "nope"}]
             ) as (server, base):
                 sleeps = []
-                with mock.patch.object(llm_mod, "_sleep", sleeps.append):
+                with mock.patch.object(_lg_llm, "_sleep", sleeps.append):
                     with self.assertRaises(LLMPermanentError) as raised:
                         self._openai_llm(base).complete("s", "u")
                 self.assertEqual(server.requests, 1)

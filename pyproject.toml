@@ -7,7 +7,7 @@ name = "bugfix-loop"
 version = "0.1.0"
 description = "LangGraph bug-fix loop with a zero-dependency fallback engine"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["loop-graph-core>=0.1,<0.2"]
 license = "MIT"
 
 [project.optional-dependencies]
