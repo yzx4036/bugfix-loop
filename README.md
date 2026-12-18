@@ -119,7 +119,7 @@ review_verdict, patch_files, report, artifacts
 
 | 字段 | 说明 |
 |------|------|
-| `adapter` | 测试执行 adapter 名（默认 `shell`；引擎/浏览器/设备 adapter 由后续迭代注册） |
+| `adapter` | 测试执行 adapter 名（默认 `shell`；可选值见下方内置 adapter 表） |
 | `test_timeout` | 单次测试命令超时秒数（默认 300） |
 | `repeat` | 打补丁后测试需连续通过 N 次才算绿（默认 1；任一失败即红） |
 | `ignore` | 额外沙箱/搜索排除 glob（与 `.bugfixignore` 合并） |
@@ -136,6 +136,19 @@ ignore = ["Library", "Temp", "node_modules"]
 ```
 
 `.bugfixignore`：一行一个 glob（`#` 注释，`dir/` 等价 `dir`），同时作用于 verify 沙箱复制与 locate 的仓库搜索。
+
+内置 adapter（`adapter` 字段取值）：
+
+| 名称 | 用途 | 入口解析 |
+|------|------|----------|
+| `shell` | 默认：直接 shell 执行 | 无 |
+| `unity-batchmode` | Unity Test Framework 批处理；报告有失败或缺报告时强制失败 | `UNITY_EXE` → Unity Hub |
+| `godot-headless` | Godot headless 测试（GUT/gdUnit4） | `GODOT_EXE` → PATH |
+| `playwright` | 浏览器测试 | `PLAYWRIGHT_CMD` → `node_modules/.bin` → PATH |
+| `hdc` | 鸿蒙真机（按 serial 加设备锁） | `HDC_EXE` → PATH |
+| `adb` | Android 真机（按 serial 加设备锁） | `ADB_EXE` → PATH |
+
+设备锁默认位于 `%PROGRAMDATA%\bugfix-loop\device-locks`（不可写时退回系统临时目录），可用 `BUGFIX_DEVICE_LOCK_DIR` 覆盖，跨项目生效。
 
 ## LLM 配置
 
