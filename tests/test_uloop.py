@@ -113,6 +113,37 @@ class UloopDebugAdapterTests(unittest.TestCase):
         self.assertTrue(any("control-play-mode --action Step" in call for call in executed))
         self.assertTrue(all("--project-path E:/Proj/UnityGame" in call for call in executed))
 
+    def test_editor_logs_are_archived(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = uloop.UloopDebugAdapter(
+                uloop.UloopClient(FAKE),
+                watch_expressions=["hp"],
+                artifacts_dir=tmp,
+            )
+            adapter.start(target="game")
+            adapter.set_breakpoint(file="Assets/Game.cs", line=3)
+            adapter.continue_()
+            archived = list((Path(tmp) / "artifacts").glob("*.json"))
+            self.assertEqual(len(archived), 1, archived)
+            self.assertIn(
+                "missing prefab", archived[0].read_text(encoding="utf-8")
+            )
+
+    def test_archive_failure_does_not_break_the_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = uloop.UloopDebugAdapter(
+                uloop.UloopClient(FAKE),
+                watch_expressions=["hp"],
+                artifacts_dir=tmp,
+            )
+            adapter.start(target="game")
+            adapter.set_breakpoint(file="Assets/Game.cs", line=3)
+            with mock.patch.object(
+                uloop, "archive_artifact", side_effect=OSError("disk full")
+            ):
+                stopped = adapter.continue_()
+            self.assertEqual(stopped["reason"], "pause-point")
+
     def test_step_before_pause_is_refused(self):
         adapter = self.adapter(watches=())
         adapter.start(target="game")

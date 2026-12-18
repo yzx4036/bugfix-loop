@@ -20,6 +20,7 @@ import re
 import subprocess
 
 from .probe import DebugAdapter, DebugAdapterError, register_debug_adapter
+from .tools import archive_artifact
 
 #: Environment variable overriding the uloop executable (or command prefix).
 ULOOP_ENV = "ULOOP_EXECUTABLE"
@@ -107,9 +108,16 @@ class UloopDebugAdapter(DebugAdapter):
     #: Cap on dynamic-code output kept in the dump (the probe caps again).
     MAX_STACK_CHARS = 20_000
 
-    def __init__(self, client: UloopClient | None = None, *, watch_expressions=None):
+    def __init__(
+        self,
+        client: UloopClient | None = None,
+        *,
+        watch_expressions=None,
+        artifacts_dir: str | None = None,
+    ):
         self.client = client or UloopClient()
         self.watch_expressions = list(watch_expressions or [])
+        self.artifacts_dir = artifacts_dir
         self._armed = False
         self._paused = False
         self._watch_ids: list[str] = []
@@ -154,7 +162,28 @@ class UloopDebugAdapter(DebugAdapter):
             raise DebugAdapterError("no pause point armed; call set_breakpoint first")
         self.client.run("await-pause-point")
         self._paused = True
+        self._archive_logs()
         return {"reason": "pause-point", "threadId": 1}
+
+    def _archive_logs(self) -> None:
+        """Persist the editor log tail next to the dump (best effort)."""
+        if not self.artifacts_dir:
+            return
+        try:
+            logs = self.client.run("get-logs")
+        except UloopError:
+            return
+        try:
+            archive_artifact(
+                self.artifacts_dir,
+                "unity-editor-logs.json",
+                json.dumps(logs, ensure_ascii=False, indent=2),
+                kind="log",
+                source="uloop get-logs",
+            )
+        except OSError:
+            # Archiving is best effort: it must never break the debug session.
+            return
 
     def step(self, kind: str = "next") -> dict:
         if not self._paused:

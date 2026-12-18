@@ -36,6 +36,8 @@ elif command == "enable-watch":
     print(json.dumps({"Success": True}))
 elif command == "get-watch-values":
     print(json.dumps({"Values": [{"Id": "bugfix-watch-0", "Type": "int", "Value": "42"}]}))
+elif command == "get-logs":
+    print(json.dumps({"Success": True, "Logs": [{"Type": "Warning", "Message": "missing prefab"}]}))
 elif command == "execute-dynamic-code":
     result = (
         "  at Game.Boom () in E:\\\\proj\\\\game.cs:3\n"
