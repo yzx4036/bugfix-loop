@@ -28,7 +28,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install loop-graph-core (framework)
-        run: python3 -m pip install "loop-graph-core @ git+https://github.com/yzx4036/loop-graph-core@v0.1.1"
+        run: python3 -m pip install "loop-graph-core @ git+https://github.com/yzx4036/loop-graph-core@v0.2.1"
       - name: Offline test baseline (OK; skips are platform-dependent, see README)
         env:
           PYTHONPATH: src
@@ -85,7 +85,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/clean-venv"
           # 框架依赖来自公开仓（0.1.x 尚未发布到索引）。
-          "$RUNNER_TEMP/clean-venv/bin/pip" install "loop-graph-core @ git+https://github.com/yzx4036/loop-graph-core@v0.1.1"
+          "$RUNNER_TEMP/clean-venv/bin/pip" install "loop-graph-core @ git+https://github.com/yzx4036/loop-graph-core@v0.2.1"
           "$RUNNER_TEMP/clean-venv/bin/pip" install dist/*.whl
           "$RUNNER_TEMP/clean-venv/bin/bugfix-loop" --version
       - name: Assert the package declares the framework dependency
@@ -102,7 +102,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install loop-graph-core with LangGraph
-        run: python3 -m pip install "loop-graph-core[langgraph] @ git+https://github.com/yzx4036/loop-graph-core@v0.1.1"
+        run: python3 -m pip install "loop-graph-core[langgraph] @ git+https://github.com/yzx4036/loop-graph-core@v0.2.1"
       - name: Install with the langgraph extra
         run: python3 -m pip install -e ".[langgraph]"
       - name: Engine parity (minigraph vs LangGraph)
