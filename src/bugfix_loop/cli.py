@@ -123,8 +123,7 @@ def main(argv=None) -> int:
             )
             _emit(result)
         elif args.command == "engine":
-            name, _end, _graph = runtime.resolve_engine()
-            _emit({"engine": name})
+            _emit({"engine": runtime.resolve_engine()})
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         print(f"bugfix-loop: error: {exc}", file=sys.stderr)
         return 1

@@ -42,7 +42,13 @@ from bugfix_loop.llm import (  # noqa: E402
     MockLLM,
     OpenAICompatLLM,
 )
-from bugfix_loop.minigraph import END, StateGraph  # noqa: E402
+from loop_graph_core.graph import (  # noqa: E402
+    END as LOOP_END,
+    GraphSpec,
+    GraphSpecError,
+    RecursionLimitError,
+    run_graph,
+)
 from bugfix_loop.runner import (  # noqa: E402
     inspect as inspect_thread,
     load_state,
@@ -1460,40 +1466,36 @@ class BugFixLoopTests(unittest.TestCase):
                 self.assertEqual(raised.exception.status, status)
                 self.assertEqual(raised.exception.attempts, 1)
 
-    # -- minigraph engine invariants ------------------------------------
+    # -- framework engine invariants ------------------------------------
+    # 这些不变量现在由 loop_graph_core 的 GraphSpec / 执行器承担，
+    # 下游测试它们是因为本项目依赖这些契约。
 
-    def test_minigraph_unmapped_conditional_raises_keyerror(self):
-        graph = StateGraph(dict)
-        graph.add_node("a", lambda state: {})
-        graph.add_conditional_edges("a", lambda state: "unmapped", {"mapped": END})
-        graph.set_entry_point("a")
-        compiled = graph.compile()
-        with self.assertRaises(KeyError):
-            compiled.invoke({})
+    def test_router_unknown_target_raises(self):
+        spec = GraphSpec(
+            entry="a",
+            nodes={"a": lambda state: {}},
+            conditional_edges={"a": lambda state: "ghost"},
+        )
+        with self.assertRaises(GraphSpecError):
+            run_graph(spec, {}, max_steps=5)
 
-    def test_minigraph_duplicate_edge_raises(self):
-        graph = StateGraph(dict)
-        graph.add_node("a", lambda state: {})
-        graph.add_edge("a", END)
-        with self.assertRaises(ValueError):
-            graph.add_edge("a", END)
+    def test_duplicate_out_edge_rejected(self):
+        with self.assertRaises(GraphSpecError):
+            GraphSpec(
+                entry="a",
+                nodes={"a": lambda state: {}},
+                edges={"a": LOOP_END},
+                conditional_edges={"a": lambda state: LOOP_END},
+            )
 
-    def test_minigraph_compile_rejects_unknown_target(self):
-        graph = StateGraph(dict)
-        graph.add_node("a", lambda state: {})
-        graph.add_edge("a", "missing")
-        graph.set_entry_point("a")
-        with self.assertRaises(ValueError):
-            graph.compile()
+    def test_spec_rejects_unknown_target(self):
+        with self.assertRaises(GraphSpecError):
+            GraphSpec(entry="a", nodes={"a": lambda state: {}}, edges={"a": "missing"})
 
-    def test_minigraph_recursion_limit(self):
-        graph = StateGraph(dict)
-        graph.add_node("a", lambda state: {})
-        graph.add_edge("a", "a")
-        graph.set_entry_point("a")
-        compiled = graph.compile()
-        with self.assertRaises(RuntimeError):
-            compiled.invoke({}, config={"recursion_limit": 3})
+    def test_recursion_limit(self):
+        spec = GraphSpec(entry="a", nodes={"a": lambda state: {}}, edges={"a": "a"})
+        with self.assertRaises(RecursionLimitError):
+            run_graph(spec, {}, max_steps=3)
 
     # -- cross-engine consistency --------------------------------------
 

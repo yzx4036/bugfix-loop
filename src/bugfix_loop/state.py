@@ -29,7 +29,7 @@ class BugFixState(TypedDict, total=False):
 
     # --- runtime control ---
     mode: str                      # "fix" | "finalize" | "rework"（入口控制）
-    phase: str                     # 当前节点名（框架引擎记账；迁移前未使用）
+    phase: str                     # 当前节点名（框架引擎记账）
     attempts: int
     thread_id: str                 # persisted thread identifier (resume / inspect)
     artifacts_dir: str             # thread artifact directory (repro / patch / report)
@@ -67,3 +67,4 @@ class BugFixState(TypedDict, total=False):
     artifacts: Annotated[list[str], operator.add]   # append-only across nodes
     artifact_manifest: Annotated[list[dict], operator.add]  # archived artifacts (path/kind/size/source)
     log: Annotated[list[str], operator.add]
+    events: list[str]              # 节点执行轨迹（框架引擎维护，环形截断）

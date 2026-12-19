@@ -29,12 +29,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import TypedDict
-from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from bugfix_loop import runtime  # noqa: E402
+from loop_graph_core.graph import GraphSpec, RecursionLimitError, compile_graph  # noqa: E402
 from bugfix_loop.runner import _RESULT_FIELDS  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -89,34 +88,28 @@ _SANDBOX_PATH_RE = re.compile(r"bugfix-sandbox-[A-Za-z0-9_.-]+")
 _TIMING_RE = re.compile(r"(?m)^(Ran \d+ tests? in )\d+(?:\.\d+)?s$")
 
 
-class _LoopState(TypedDict):
-    n: int
-
-
-def _loop_node(state):
-    return {"n": state.get("n", 0) + 1}
-
-
 def _recursion_outcome(engine: str) -> dict:
-    """Run an always-looping graph once and classify how the limit surfaced."""
-    with mock.patch.dict(os.environ, {"BUGFIX_ENGINE": engine}):
-        _name, _end, state_graph = runtime.resolve_engine()
-    graph = state_graph(_LoopState)
-    graph.add_node("loop", _loop_node)
-    graph.add_edge("loop", "loop")
-    graph.set_entry_point("loop")
-    compiled = graph.compile()
+    """Run an always-looping graph once and classify how the limit surfaced.
+
+    Both engines now go through the framework adapter, which maps the native
+    recursion exception to ``RecursionLimitError`` with the failure state
+    attached - so the outcome is fully comparable (not just "exceeded").
+    """
+    spec = GraphSpec(
+        entry="loop",
+        nodes={"loop": lambda state: {"n": state.get("n", 0) + 1}},
+        edges={"loop": "loop"},
+    )
+    compiled = compile_graph(spec, max_steps=3, engine=engine)
     try:
         compiled.invoke({"n": 0}, config={"recursion_limit": 3})
-    except BaseException as exc:  # noqa: BLE001 - engines raise different types
-        message = str(exc)
-        exceeded = (
-            isinstance(exc, RecursionError)
-            or "recursion" in message.lower()
-            or "step limit" in message.lower()
-        )
-        return {"exceeded": exceeded, "type": type(exc).__name__}
-    return {"exceeded": False, "type": None}
+    except BaseException as exc:  # noqa: BLE001 - classify, don't propagate
+        return {
+            "exceeded": isinstance(exc, RecursionLimitError),
+            "type": type(exc).__name__,
+            "state": getattr(exc, "state", None),
+        }
+    return {"exceeded": False, "type": None, "state": None}
 
 
 class EngineParityTests(unittest.TestCase):

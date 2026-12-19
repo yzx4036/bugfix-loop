@@ -1,40 +1,33 @@
-"""Runtime adapter: use LangGraph when installed, else the built-in engine.
+"""Runtime adapter: engine selection via ``loop_graph_core.graph.engine``.
 
 The project is a LangGraph project first.  ``minigraph`` is a zero-dependency
 subset used only so the CLI still runs on machines without network access.
 
 Engine selection is resolved lazily by :func:`resolve_engine` (never at import
 time), so a bad ``BUGFIX_ENGINE`` value surfaces as a normal CLI error instead
-of an import-time traceback.
+of an import-time traceback.  This project's ``BUGFIX_ENGINE`` wins over the
+framework's ``LOOP_ENGINE``.
 """
 
 from __future__ import annotations
 
 import os
 
-try:  # pragma: no cover - depends on the environment
-    from langgraph.graph import END, StateGraph
+from loop_graph_core.graph import (
+    ENGINE_ENV as FRAMEWORK_ENGINE_ENV,
+    ENGINES,
+    HAS_LANGGRAPH,
+)
+from loop_graph_core.graph import resolve_engine as _framework_resolve_engine
 
-    HAS_LANGGRAPH = True
-except ImportError:  # pragma: no cover
-    from .minigraph import END, StateGraph
-
-    HAS_LANGGRAPH = False
-
-#: Values accepted by ``BUGFIX_ENGINE``.
-ENGINES = ("minigraph", "langgraph")
-
-#: Environment variable forcing one engine (unset = automatic choice).
+#: This project's environment variable (takes priority over ``LOOP_ENGINE``).
 ENGINE_ENV = "BUGFIX_ENGINE"
 
-_INSTALL_HINT = 'install it with: pip install -e ".[langgraph]"'
 
+def resolve_engine() -> str:
+    """Resolve the graph engine at call time: ``langgraph`` or ``minigraph``.
 
-def resolve_engine() -> tuple[str, str, type]:
-    """Resolve the graph engine at call time.
-
-    Returns ``(name, END, StateGraph)``.  ``BUGFIX_ENGINE`` may force
-    ``minigraph`` or ``langgraph``; when unset the automatic choice is kept
+    ``BUGFIX_ENGINE`` may force one engine; when unset the framework decides
     (LangGraph if installed, minigraph otherwise).
 
     Raises ``ValueError`` for an unknown value and ``RuntimeError`` when
@@ -42,30 +35,13 @@ def resolve_engine() -> tuple[str, str, type]:
     """
     requested = os.environ.get(ENGINE_ENV, "").strip().lower()
     if not requested:
-        requested = "langgraph" if HAS_LANGGRAPH else "minigraph"
-    if requested not in ENGINES:
-        raise ValueError(
-            f"unknown {ENGINE_ENV}: {requested!r} "
-            f"(expected one of: {', '.join(ENGINES)})"
-        )
-    if requested == "langgraph":
-        if not HAS_LANGGRAPH:
-            raise RuntimeError(
-                f"{ENGINE_ENV}=langgraph requested but langgraph is not installed; "
-                f"{_INSTALL_HINT}"
-            )
-        return "langgraph", END, StateGraph
-    from .minigraph import END as MINI_END
-    from .minigraph import StateGraph as MiniStateGraph
-
-    return "minigraph", MINI_END, MiniStateGraph
+        return _framework_resolve_engine(os.environ)
+    return _framework_resolve_engine({**os.environ, FRAMEWORK_ENGINE_ENV: requested})
 
 
 __all__ = [
-    "END",
     "ENGINES",
     "ENGINE_ENV",
     "HAS_LANGGRAPH",
-    "StateGraph",
     "resolve_engine",
 ]
