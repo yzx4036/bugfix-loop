@@ -28,7 +28,8 @@ class BugFixState(TypedDict, total=False):
     artifact_globs: list[str]      # files matched in the sandbox are archived per run
 
     # --- runtime control ---
-    phase: str                     # "fix" | "finalize" | "rework"
+    mode: str                      # "fix" | "finalize" | "rework"（入口控制）
+    phase: str                     # 当前节点名（框架引擎记账；迁移前未使用）
     attempts: int
     thread_id: str                 # persisted thread identifier (resume / inspect)
     artifacts_dir: str             # thread artifact directory (repro / patch / report)

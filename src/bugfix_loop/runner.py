@@ -615,7 +615,7 @@ def run_task(
 
         state = {
             **task,
-            "phase": "fix",
+            "mode": "fix",
             "attempts": 0,
             "thread_id": thread_id,
             "artifacts_dir": str(artifacts_dir),
@@ -631,7 +631,7 @@ def run_task(
             graph = build_graph(llm or get_llm())
             result = graph.invoke(state, config=config)
             if auto_approve and result.get("status") == "awaiting_approval":
-                result = graph.invoke({**result, "phase": "finalize"}, config=config)
+                result = graph.invoke({**result, "mode": "finalize"}, config=config)
         except Exception as exc:
             # The snapshot save happens while the thread lock is still held.
             _save_failure_snapshot(home, thread_id, state, exc)
@@ -664,9 +664,9 @@ def resume(
         # Never trust the persisted path: it may come from another machine/home.
         state["artifacts_dir"] = str(thread_dir(home, thread_id))
         if approved:
-            state["phase"] = "finalize"
+            state["mode"] = "finalize"
         else:
-            state["phase"] = "rework"
+            state["mode"] = "rework"
             state["attempts"] = int(state.get("attempts", 0)) + 1
             state["reject_reason"] = reason
             state["verify_ok"] = False

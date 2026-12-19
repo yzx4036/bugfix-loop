@@ -73,12 +73,12 @@ def _write_artifact(state: BugFixState, name: str, content: str) -> str | None:
 # --------------------------------------------------------------------------- #
 
 def entry(state: BugFixState) -> dict:
-    phase = state.get("phase") or "fix"
-    return {"phase": phase, "log": [f"entry: phase={phase}"]}
+    mode = state.get("mode") or "fix"
+    return {"mode": mode, "log": [f"entry: mode={mode}"]}
 
 
 def route_entry(state: BugFixState) -> str:
-    return state.get("phase") or "fix"
+    return state.get("mode") or "fix"
 
 
 def intake(state: BugFixState) -> dict:
