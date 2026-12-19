@@ -54,8 +54,17 @@ def _parse_json(text: str) -> dict:
 
 
 def _parse_fence(text: str, lang: str) -> str:
+    """Extract a fenced block, keeping exactly one trailing newline.
+
+    Unified diffs must end with a newline: ``patch`` (notably Apple patch 2.0)
+    rejects a hunk whose last context line has no terminator.  ``.strip()` used
+    to drop it, which only surfaced when the mock patch was applied for real.
+    """
     match = re.search(rf"```(?:{lang})?\s*\n(.*?)```", text, re.S)
-    return match.group(1).strip() if match else ""
+    if not match:
+        return ""
+    body = match.group(1).strip()
+    return f"{body}\n" if body else ""
 
 
 def _write_artifact(state: BugFixState, name: str, content: str) -> str | None:
@@ -192,6 +201,8 @@ def fix(state: BugFixState) -> dict:
         f"Previous verification failure:\n{state.get('verify_output', '')[-3000:]}"
     )
     text = llm.complete(system, user)
+    # Unified diffs need a terminating newline (Apple patch rejects the last
+    # context line otherwise); _parse_fence guarantees exactly one.
     patch = _parse_fence(text, "diff") or text
     note = ""
     try:
