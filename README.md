@@ -40,9 +40,10 @@ bash scripts/init.sh                # macOS / Linux / git-bash；可选 --test
 pwsh -File scripts/init.ps1         # Windows PowerShell；-Test -NoVenv
 ```
 
-手动安装：
+手动安装（框架依赖来自公开仓，0.1.x 尚未发布到索引）：
 
 ```bash
+pip install "loop-graph-core @ git+https://github.com/yzx4036/loop-graph-core@v0.1.1"
 pip install -e .                    # 需要 Python >= 3.10
 ```
 

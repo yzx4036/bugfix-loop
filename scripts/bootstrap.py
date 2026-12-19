@@ -29,6 +29,8 @@ from pathlib import Path
 
 MIN_PYTHON = (3, 10)
 ROOT = Path(__file__).resolve().parent.parent
+#: Framework dependency source (public repo until loop-graph-core is on an index).
+FRAMEWORK_URL = "git+https://github.com/yzx4036/loop-graph-core@v0.1.1"
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, env: dict | None = None) -> None:
@@ -80,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pip_flags = ["--quiet"] if args.quiet else []
     run([python, "-m", "pip", "install", "--upgrade", "pip", *pip_flags])
+    # Framework dependency (loop-graph-core): installed from the public repository
+    # until 0.1.x is published on a package index.
+    run([python, "-m", "pip", "install", f"loop-graph-core[langgraph] @ {FRAMEWORK_URL}", *pip_flags])
     # Install the LangGraph extra by default: the project is LangGraph-first and
     # minigraph is only the offline fallback when langgraph is not importable.
     run([python, "-m", "pip", "install", "-e", f"{ROOT}[langgraph]", *pip_flags])

@@ -23,10 +23,12 @@ jobs:
           - os: windows-latest
             python-version: "3.13"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install loop-graph-core (framework)
+        run: python3 -m pip install "loop-graph-core @ git+https://github.com/yzx4036/loop-graph-core@v0.1.1"
       - name: Offline test baseline (OK; skips are platform-dependent, see README)
         env:
           PYTHONPATH: src
@@ -71,8 +73,8 @@ jobs:
     name: package (wheel installs cleanly)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build the wheel
@@ -82,21 +84,25 @@ jobs:
       - name: Install the wheel into a clean venv and run it
         run: |
           python3 -m venv "$RUNNER_TEMP/clean-venv"
+          # 框架依赖来自公开仓（0.1.x 尚未发布到索引）。
+          "$RUNNER_TEMP/clean-venv/bin/pip" install "loop-graph-core @ git+https://github.com/yzx4036/loop-graph-core@v0.1.1"
           "$RUNNER_TEMP/clean-venv/bin/pip" install dist/*.whl
           "$RUNNER_TEMP/clean-venv/bin/bugfix-loop" --version
-      - name: Assert the package has no runtime dependencies
+      - name: Assert the package declares the framework dependency
         run: |
-          # `pip show` prints "Requires:" with nothing after it (dependencies = []).
-          "$RUNNER_TEMP/clean-venv/bin/pip" show bugfix-loop | grep -Eq '^Requires: *$'
+          # 运行时依赖只剩 loop-graph-core（LangGraph 由框架的可选 extra 提供）。
+          "$RUNNER_TEMP/clean-venv/bin/pip" show bugfix-loop | grep -Eq '^Requires: loop-graph-core'
 
   parity:
     name: parity (langgraph extra)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Install loop-graph-core with LangGraph
+        run: python3 -m pip install "loop-graph-core[langgraph] @ git+https://github.com/yzx4036/loop-graph-core@v0.1.1"
       - name: Install with the langgraph extra
         run: python3 -m pip install -e ".[langgraph]"
       - name: Engine parity (minigraph vs LangGraph)

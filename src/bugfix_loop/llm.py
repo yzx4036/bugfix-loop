@@ -19,6 +19,8 @@ project root > defaults.
 
 from __future__ import annotations
 
+import os
+
 from loop_graph_core.llm import (
     ANTHROPIC_BASE_URL,
     AnthropicLLM as _AnthropicLLM,
@@ -115,8 +117,19 @@ def llm_timeout() -> float:
 
 
 def get_llm() -> LLM:
-    """Build the LLM from the environment (see module docstring)."""
+    """Build the LLM from the environment (see module docstring).
+
+    The mock provider keeps this project's business fixtures: a bare framework
+    mock would return free text and the nodes expect structured JSON.
+    """
     load_env()
+    names = env_names(ENV_PREFIX)
+    provider = (os.environ.get(names["provider"]) or "").strip().lower()
+    api_key = (os.environ.get(names["api_key"]) or "").strip()
+    if not provider:
+        provider = "openai-compatible" if api_key else "mock"
+    if provider == "mock":
+        return MockLLM()
     return chat_from_env(prefix=ENV_PREFIX)
 
 
