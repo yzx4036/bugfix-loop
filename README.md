@@ -159,7 +159,7 @@ adapter 的开发与引擎接入（含调试探针、IDE 边界）见 `docs/adap
 
 | 变量 | 说明 |
 |------|------|
-| `BUGFIX_LLM_PROVIDER` | `mock` / `openai-compatible` / `anthropic` |
+| `BUGFIX_LLM_PROVIDER` | `mock` / `openai-compatible` / `anthropic` / `opencode`（沿用 OpenCode 自身配置，见 `opencode_config.py`；opencode.ai 网关自动附带浏览器 UA 与 `x-opencode-session`，可用 `BUGFIX_LLM_USER_AGENT` / `BUGFIX_LLM_SESSION_ID` 覆盖） |
 | `BUGFIX_LLM_BASE_URL` | OpenAI 兼容端点（默认 `https://api.openai.com/v1`） |
 | `BUGFIX_LLM_API_KEY` | API key（anthropic 也可用 `ANTHROPIC_API_KEY`） |
 | `BUGFIX_LLM_MODEL` | 模型名 |

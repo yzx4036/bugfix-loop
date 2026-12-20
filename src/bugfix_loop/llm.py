@@ -8,6 +8,8 @@ API key is configured, otherwise openai-compatible):
   - ``anthropic``: Anthropic Messages API via urllib.
   - ``mock``: deterministic offline outputs so the whole graph runs with no
     network and no key.  Used for tests and demos.
+  - ``opencode``: reuse the provider/model configured in OpenCode itself
+    (see :mod:`bugfix_loop.opencode_config`).
 
 Transport, error classification, retries and ``.env`` loading live in the
 framework; this module keeps the project's ``BUGFIX_LLM_*`` environment prefix,
@@ -94,12 +96,23 @@ class MockLLM(MockChatLLM):
 
 
 class OpenAICompatLLM(_OpenAICompatLLM):
-    """OpenAI-compatible provider; retries default to ``BUGFIX_LLM_MAX_RETRIES``."""
+    """OpenAI-compatible provider; retries default to ``BUGFIX_LLM_MAX_RETRIES``.
 
-    def __init__(self, *args, max_retries: int | None = None, **kwargs) -> None:
+    ``extra_headers`` are added to every request (the OpenCode Go gateway
+    needs a browser user agent and an ``x-opencode-session`` header).
+    """
+
+    def __init__(self, *args, max_retries: int | None = None, extra_headers=None, **kwargs) -> None:
         if max_retries is None:
             max_retries = llm_max_retries(ENV_PREFIX)
+        self.extra_headers = dict(extra_headers or {})
         super().__init__(*args, max_retries=max_retries, **kwargs)
+
+    def _request(self, system: str, user: str, *, json_mode: bool, stream: bool):
+        request = super()._request(system, user, json_mode=json_mode, stream=stream)
+        for name, value in self.extra_headers.items():
+            request.add_header(name, value)
+        return request
 
 
 class AnthropicLLM(_AnthropicLLM):
@@ -130,6 +143,20 @@ def get_llm() -> LLM:
         provider = "openai-compatible" if api_key else "mock"
     if provider == "mock":
         return MockLLM()
+    if provider == "opencode":
+        # Reuse the model OpenCode itself is configured with.  The mapping is
+        # passed explicitly so the key never lands in os.environ.
+        from .opencode_config import opencode_llm_env, opencode_request_headers
+
+        values = opencode_llm_env()
+        base_url = values[f"{ENV_PREFIX}_BASE_URL"]
+        return OpenAICompatLLM(
+            base_url=base_url,
+            api_key=values[f"{ENV_PREFIX}_API_KEY"],
+            model=values[f"{ENV_PREFIX}_MODEL"],
+            timeout=llm_timeout(),
+            extra_headers=opencode_request_headers(base_url),
+        )
     return chat_from_env(prefix=ENV_PREFIX)
 
 
