@@ -1,0 +1,11 @@
+{
+  "task_id": "web-counter",
+  "repo": ".",
+  "bug": "the counter increments by 2 on a single click",
+  "logs": "expected #count to be '1', received '2'",
+  "test_cmd": "npx playwright test",
+  "adapter": "playwright",
+  "artifact_globs": ["playwright-report/index.html", "test-results"],
+  "max_attempts": 2,
+  "allow_write": false
+}

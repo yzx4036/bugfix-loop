@@ -1,0 +1,9 @@
+{
+  "task_id": "e2e-demo",
+  "repo": ".",
+  "bug": "score([]) raises IndexError: the tail slice is read without a bounds check",
+  "logs": "Traceback (most recent call last):\n  File \"src/compute.py\", line 5, in score\n    return records[0] + len(records[1:])\nIndexError: list index out of range",
+  "test_cmd": "python -m unittest discover -s tests -q",
+  "max_attempts": 2,
+  "allow_write": false
+}
