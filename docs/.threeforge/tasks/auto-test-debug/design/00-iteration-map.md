@@ -113,20 +113,26 @@ Track D 文档:      #17（末轮）
 | #17 | ✅ 完成 | `docs/adapters.md`（adapter 开发、引擎接入、IDE 边界）+ README 链接 |
 | #22 | 🟡 第一版 | CLI 封装 / 登录门 / automation 会话 / 小游戏 log 探针已实现；真实 IDE 验收未跑 |
 | #23 | ⬜ 新建 | Unity 项目接入 uloop（#12/#16 的真实环境前置） |
+| #24 | ✅ 完成 | `BUGFIX_LLM_PROVIDER=opencode`（含 opencode-go 网关 header），真实订阅冒烟通过 |
+| #25 | ⬜ 新建 | OpenCode 插件模块（侧边栏实时状态 KV） |
+| #26 | ✅ 已实现 | 环境失败分类、补丁目标预检、escalation 分类；项目侧 `.bugfixignore` 实测 8s 复制 + 97 passed |
 
-### 8.2 剩余 backlog
+### 8.2 剩余 backlog（按优先级）
 
-1. #23 Unity uloop 接入（真实编辑器前置）
-2. #22 真实 IDE 验收（扫码登录 + automator）
-3. #18-#21 验收实跑：需要真实环境（Unity 编辑器、设备、浏览器、引擎）
+1. #23 Unity uloop 接入收尾（文档四个高频坑；预检已实跑通过）
+2. #12/#16 Unity 实测（batchmode 需关编辑器；uloop pause-point）
+3. #22 微信真实 IDE 验收（扫码登录 + automator）
+4. #25 OpenCode 插件模块（侧边栏实时状态，sidebar slot API 待确认）
+5. #18-#21 验收实跑 + #17 文档核对
 
-### 8.3 重排（iter-09 ~ iter-11）
+### 8.3 重排（iter-10 ~ iter-12）
 
 | 迭代 | 主题 | 票 | 出轮判据 |
 |------|------|----|----------|
-| iter-09 | Unity 真机接入 | #23 → #12/#16 的 Unity 实测（#19/#20 的 Unity 部分） | uloop Ready + 端口 LISTENING；编辑器内 compile/Play/日志可证 |
-| iter-10 | 微信开发者工具验收 | #22（小程序 automator → 小游戏 log 探针） | #22 验收要点 |
-| iter-11 | 全量验收收口 | #18 #19 #20 #21（按真实环境能力）+ #17 收尾 | 对应验收票全绿或明确记录环境缺失 |
+| ~~iter-09~~ | ~~真实使用修复~~ | ~~#26~~ | ✅ 完成（2026-12-20，237 tests OK；rev19 确认轮未跑） |
+| iter-10 | Unity 轨收口 | #23 文档收尾 → #12 batchmode 实测（关编辑器）→ #16 pause-point 实测 | uloop Ready；红绿可证；文档四坑齐全 |
+| iter-11 | 微信验收 + 插件 | #22 真实 IDE 验收；#25 插件模块起步（KV store + 采集器） | #22 验收要点；插件侧边栏可显示会话内任务 |
+| iter-12 | 验收收口 | #18 #19 #20 #21 + #17 文档核对 | 验收票全绿或明确记录环境缺失 |
 
-依赖：iter-09 独立且优先（Unity 是每天在用的引擎）；iter-10 独立，可与 iter-09 并行；iter-11 依赖前两者与真实环境。
+依赖：iter-10 依赖 #23 文档与编辑器可用；iter-11 两条线互相独立；iter-12 依赖前两轮结论。
 
