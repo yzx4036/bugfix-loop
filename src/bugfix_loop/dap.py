@@ -126,8 +126,21 @@ class DAPClient:
             return DAPError(f"DAP connection closed while waiting for {what}")
         return DAPError(f"timeout after {timeout:g}s waiting for {what}")
 
-    def send_request(self, command: str, arguments: dict | None = None, *, timeout: float | None = None) -> dict:
-        """Send one request and return the full (successful) response."""
+    def send_request(
+        self,
+        command: str,
+        arguments: dict | None = None,
+        *,
+        timeout: float | None = None,
+        wait: bool = True,
+    ) -> dict | int | None:
+        """Send one request and return the full (successful) response.
+
+        With ``wait=False`` the request is only written and its sequence
+        number is returned; consume the response later with
+        :meth:`take_response`.  Some adapters (debugpy) answer ``launch``
+        only after ``configurationDone``, so blocking on it would deadlock.
+        """
         timeout = self.timeout if timeout is None else timeout
         with self._condition:
             self._seq += 1
@@ -140,6 +153,8 @@ class DAPClient:
                 self._writer.flush()
             except OSError as exc:
                 raise DAPError(f"cannot write DAP request {command!r}: {exc}") from exc
+            if not wait:
+                return seq
             deadline = time.monotonic() + timeout
             while seq not in self._responses:
                 remaining = deadline - time.monotonic()
@@ -170,6 +185,17 @@ class DAPClient:
 
     # -- protocol helpers ----------------------------------------------
 
+    def take_response(self, seq: int, *, timeout: float = 0.0) -> dict | None:
+        """Consume a stored response (e.g. from a ``wait=False`` request)."""
+        with self._condition:
+            deadline = time.monotonic() + timeout
+            while seq not in self._responses:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._condition.wait(remaining)
+            return self._responses.pop(seq)
+
     def initialize(self, *, adapter_id: str = "bugfix-loop", **capabilities) -> dict:
         return self.send_request(
             "initialize",
@@ -184,11 +210,11 @@ class DAPClient:
             },
         )
 
-    def launch(self, arguments: dict) -> dict:
-        return self.send_request("launch", arguments)
+    def launch(self, arguments: dict, *, wait: bool = True) -> dict | int | None:
+        return self.send_request("launch", arguments, wait=wait)
 
-    def attach(self, arguments: dict) -> dict:
-        return self.send_request("attach", arguments)
+    def attach(self, arguments: dict, *, wait: bool = True) -> dict | int | None:
+        return self.send_request("attach", arguments, wait=wait)
 
     def set_breakpoints(self, source: str, breakpoints: list[dict]) -> dict:
         return self.send_request(

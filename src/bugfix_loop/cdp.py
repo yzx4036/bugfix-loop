@@ -277,6 +277,17 @@ class CDPDebugAdapter(DebugAdapter):
             "threadId": 1,
         }
 
+    def wait_paused(self) -> dict:
+        """Wait for the next ``Debugger.paused`` event (no resume sent)."""
+        return self._wait_paused()
+
+    def evaluate(self, expression: str) -> dict:
+        """Evaluate JavaScript in the target (returns the CDP result)."""
+        return self._require_client().send(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True},
+        )
+
     def _release(self) -> None:
         if self._released:
             return

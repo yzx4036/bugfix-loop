@@ -7,12 +7,15 @@ Skipped when node or websocket-client is unavailable.
 
 from __future__ import annotations
 
+import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -33,6 +36,101 @@ except ModuleNotFoundError:
 requires_node = unittest.skipUnless(
     NODE and HAS_WEBSOCKET, "node and websocket-client are required"
 )
+
+EDGE = next(
+    (
+        path
+        for path in (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        )
+        if Path(path).is_file()
+    ),
+    None,
+)
+
+requires_browser = unittest.skipUnless(
+    EDGE and HAS_WEBSOCKET, "a Chromium browser and websocket-client are required"
+)
+
+
+@requires_browser
+class BrowserCDPTests(unittest.TestCase):
+    """Real Chromium (Edge/Chrome) CDP session: breakpoint, scopes, step out."""
+
+    def test_breakpoint_scopes_and_step_out(self):
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            process = subprocess.Popen(
+                [
+                    EDGE,
+                    "--headless",
+                    "--disable-gpu",
+                    "--remote-debugging-port=0",
+                    f"--user-data-dir={tmp}",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            adapter = None
+            try:
+                lines: queue.Queue = queue.Queue()
+
+                def pump(stream):
+                    for line in stream:
+                        lines.put(line)
+
+                threading.Thread(
+                    target=pump, args=(process.stderr,), daemon=True
+                ).start()
+                port = None
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    try:
+                        line = lines.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    match = re.search(r"ws://127\.0\.0\.1:(\d+)/", line)
+                    if match:
+                        port = int(match.group(1))
+                        break
+                self.assertIsNotNone(port, "the browser did not open a debugging port")
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/json/list", timeout=10
+                ) as response:
+                    targets = json.load(response)
+                page = next(t for t in targets if t.get("type") == "page")
+                adapter = cdp.CDPDebugAdapter(timeout=15)
+                adapter.start(target=page["webSocketDebuggerUrl"])
+                adapter.evaluate(
+                    "setTimeout(function outer(){ function inner(){ "
+                    "var local = 40; debugger; local + 1; } inner(); }, 0)"
+                )
+                adapter.wait_paused()
+                before = adapter.get_stack()
+                variables = {}
+                for scope in adapter.get_scopes(1):
+                    for var in adapter.get_variables(scope["variables_reference"]):
+                        variables.setdefault(var["name"], var["value"])
+                self.assertEqual(variables.get("local"), "40")
+                adapter.step("out")
+                after = adapter.get_stack()
+                self.assertLess(len(after), len(before))
+            finally:
+                if adapter is not None:
+                    adapter.stop()
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
 
 
 def start_node_inspector(script: Path, timeout: float = 20.0):
@@ -106,6 +204,20 @@ class CDPAdapterTests(unittest.TestCase):
     def test_send_before_connect_is_refused(self):
         with self.assertRaises(cdp.CDPError):
             cdp.CDPClient("ws://127.0.0.1:1").send("Debugger.enable")
+
+    def test_connection_failure_names_the_endpoint(self):
+        import socket
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        try:
+            with self.assertRaises(cdp.CDPError) as raised:
+                cdp.CDPClient(f"ws://127.0.0.1:{port}/x", timeout=1).connect()
+        finally:
+            server.close()
+        self.assertIn(str(port), str(raised.exception))
 
     def test_unknown_step_kind_is_rejected(self):
         adapter = cdp.CDPDebugAdapter()

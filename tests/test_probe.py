@@ -238,6 +238,95 @@ class DAPClientTests(unittest.TestCase):
         finally:
             adapter.stop()
 
+    def test_wait_false_response_is_consumed_later(self):
+        reader = io.BytesIO()
+        reader.write(
+            dap.encode_message(
+                {
+                    "seq": 1,
+                    "type": "response",
+                    "request_seq": 1,
+                    "success": False,
+                    "message": "boom",
+                }
+            )
+        )
+        reader.write(
+            dap.encode_message(
+                {"seq": 2, "type": "response", "request_seq": 2, "success": True}
+            )
+        )
+        reader.seek(0)
+        client = dap.DAPClient(reader, io.BytesIO(), timeout=2)
+        client.start()
+        try:
+            first = client.send_request("launch", {}, wait=False)
+            second = client.send_request("configurationDone", {}, wait=False)
+            self.assertEqual((first, second), (1, 2))
+            rejected = client.take_response(1, timeout=2)
+            self.assertFalse(rejected["success"])
+            self.assertEqual(rejected["message"], "boom")
+            self.assertTrue(client.take_response(2, timeout=2)["success"])
+            self.assertIsNone(client.take_response(3))
+        finally:
+            client.join(timeout=2)
+
+
+try:
+    import debugpy  # noqa: F401
+
+    HAS_DEBUGPY = True
+except ModuleNotFoundError:
+    HAS_DEBUGPY = False
+
+requires_debugpy = unittest.skipUnless(HAS_DEBUGPY, "debugpy is required")
+
+
+@requires_debugpy
+class DebugpyDAPTests(unittest.TestCase):
+    """#20: a real debugpy DAP session (not only the fake adapter)."""
+
+    def test_exception_breakpoint_reports_stack_and_locals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "boom.py"
+            script.write_text(
+                "def fail(n):\n"
+                "    value = n * 2\n"
+                "    raise ValueError('boom')\n"
+                "\n"
+                "fail(21)\n",
+                encoding="utf-8",
+            )
+            adapter = probe.DAPDebugAdapter(
+                [sys.executable, "-m", "debugpy.adapter"],
+                launch_args={
+                    "program": str(script),
+                    "justMyCode": True,
+                    "console": "internalConsole",
+                },
+                timeout=30,
+            )
+            try:
+                adapter.start(target=str(script))
+                adapter.set_breakpoint(exception="uncaught")
+                adapter.continue_()
+                dump = probe.collect_dump(
+                    adapter,
+                    target=str(script),
+                    breakpoint={"exception": "uncaught"},
+                    stopped_reason="exception",
+                )
+                probe.validate_dump(dump)
+                self.assertTrue(dump["stack"])
+                names = {
+                    var["name"]: var["value"]
+                    for scope in dump["scopes"]
+                    for var in scope["variables"]
+                }
+                self.assertEqual(names.get("value"), "42")
+            finally:
+                adapter.stop()
+
 
 class LocateDumpIntegrationTests(unittest.TestCase):
     """#20: locate() must actually quote debug probe dumps in its prompt."""

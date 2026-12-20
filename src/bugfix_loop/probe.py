@@ -435,6 +435,7 @@ class DAPDebugAdapter(DebugAdapter):
         self._client = None
         self._configured = False
         self._thread_id = None
+        self._pending_launch: int | None = None
         self._stopped: dict = {}
 
     def _require_client(self) -> DAPClient:
@@ -458,9 +459,15 @@ class DAPDebugAdapter(DebugAdapter):
             self._client.start()
             self._client.initialize()
             if self.attach_args:
-                self._client.attach({**self.attach_args, "target": target})
+                self._pending_launch = self._client.attach(
+                    {**self.attach_args, "target": target}, wait=False
+                )
             else:
-                self._client.launch({"program": target, **self.launch_args})
+                # debugpy answers launch only after configurationDone: do not
+                # block here, the initialized event is the real handshake.
+                self._pending_launch = self._client.launch(
+                    {"program": target, **self.launch_args}, wait=False
+                )
             self._client.wait_event("initialized")
         except BaseException:
             # A failed handshake must not leave the adapter process running.
@@ -493,6 +500,24 @@ class DAPDebugAdapter(DebugAdapter):
         if not self._configured:
             self._require_client().configuration_done()
             self._configured = True
+            self._check_launch()
+
+    def _check_launch(self) -> None:
+        """Surface a failed (or missing) launch response that was not awaited."""
+        seq = self._pending_launch
+        if seq is None:
+            return
+        self._pending_launch = None
+        response = self._require_client().take_response(
+            seq, timeout=self._require_client().timeout
+        )
+        if response is None:
+            raise DebugAdapterError("the adapter never answered the launch request")
+        if not response.get("success", False):
+            raise DebugAdapterError(
+                "the adapter rejected the launch request: "
+                f"{response.get('message') or response}"
+            )
 
     def _wait_stopped(self) -> dict:
         event = self._require_client().wait_event("stopped")
@@ -560,6 +585,7 @@ class DAPDebugAdapter(DebugAdapter):
         self._process = None
         self._configured = False
         self._thread_id = None
+        self._pending_launch = None
         self._stopped = {}
         if client is not None:
             client.disconnect(terminate_debuggee=True, timeout=2.0)
