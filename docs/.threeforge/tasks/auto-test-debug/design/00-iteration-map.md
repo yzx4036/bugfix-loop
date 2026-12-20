@@ -112,28 +112,27 @@ Track D 文档:      #17（末轮）
 | #16 | ✅ 完成 | uloop 调试 adapter（pause-point / step / watch / 栈 / 日志归档） |
 | #17 | ✅ 完成 | `docs/adapters.md`（adapter 开发、引擎接入、IDE 边界）+ README 链接 |
 | #22 | 🟡 第一版 | CLI 封装 / 登录门 / automation 会话 / 小游戏 log 探针已实现；真实 IDE 验收未跑 |
-| #23 | ⬜ 新建 | Unity 项目接入 uloop（#12/#16 的真实环境前置） |
+| #23 | ✅ 关闭 | Unity 项目接入 uloop（预检 + 文档 + 真实 pause-point） |
 | #24 | ✅ 完成 | `BUGFIX_LLM_PROVIDER=opencode`（含 opencode-go 网关 header），真实订阅冒烟通过 |
-| #25 | ⬜ 新建 | OpenCode 插件模块（侧边栏实时状态 KV） |
+| #25 | 🟡 数据层 | `opencode-plugin/`：KV store + collector，5 个 node 测试；TUI 渲染待 #27 |
+| #27 | ⬜ 新建 | TUI 侧边栏插件预研与设计 |
+| #28 | ⬜ 新建 | 切换模型到 opencode-go 不成功：读不到 API key |
 | #26 | ✅ 已实现 | 环境失败分类、补丁目标预检、escalation 分类；项目侧 `.bugfixignore` 实测 8s 复制 + 97 passed |
 
 ### 8.2 剩余 backlog（按优先级）
 
-1. #23 Unity uloop 接入收尾（文档四个高频坑；预检已实跑通过）
-2. #12/#16 Unity 实测（batchmode 需关编辑器；uloop pause-point）
-3. #22 微信真实 IDE 验收（扫码登录 + automator）
-4. #25 OpenCode 插件模块（侧边栏实时状态，sidebar slot API 待确认）
-5. #18-#21 验收实跑 + #17 文档核对
+1. #25/#27 OpenCode 插件模块与 TUI 预研
+2. #28 切换模型到 opencode-go 订阅读不到 API key
+3. #22 微信开发者工具真实验收
+4. #10 #11 #13 #19 #21 验收 demo 实跑（`acceptance/` 已固化）
 
-### 8.3 重排（iter-10 ~ iter-13）
+### 8.3 重排（iter-12 ~ iter-14）
 
 | 迭代 | 主题 | 票 | 出轮判据 |
 |------|------|----|----------|
-| ~~iter-09~~ | ~~真实使用修复~~ | ~~#26~~ | ✅ 完成（2026-12-20，237 tests OK；rev19 go） |
-| iter-10 | Unity 轨收口 | #23 收尾 → #12 batchmode 实测（需关编辑器 + EditMode 测试程序集） | uloop Ready；红绿可证；#23/#12 可关闭 |
-| ~~iter-11~~ | ~~调试验收补全~~ | ~~#20~~ | ✅ 完成（2026-12-20）：debugpy / Node / Edge CDP 真实会话、端口报错、VS Code attach 人工验证通过，#20 已关闭 |
-| iter-12 | 微信 + 插件 | #22 真实 IDE 验收；#25 插件模块（KV store + 采集器） | #22 验收要点；插件侧边栏显示会话内任务 |
-| iter-13 | 最终收口 | #19 #21 + #17 文档核对 | 验收票全绿或明确记录环境缺失 |
+| iter-12 | 插件与模型配置 | #27 预研 → #25 UI 原型；#28 修复 | 插件原型显示会话内线程；#28 可通过 opencode provider 取到 key |
+| iter-13 | 微信开发者工具 | #22 真实验收 | #22 验收要点 |
+| iter-14 | 验收实跑与收口 | #10 #11 #13 #19 #21（`acceptance/`）+ #17 核对 | 对应 demo 实跑通过并关闭 |
 
-依赖：iter-10 依赖编辑器可用；iter-11 无前置（debugpy 可 pip 安装，浏览器工具待确认）；iter-12 两条线独立；iter-13 最后收口。
+依赖：iter-12 全本地可做；iter-13 需要 IDE 运行与登录；iter-14 需要设备 / 浏览器 / 引擎环境。
 
