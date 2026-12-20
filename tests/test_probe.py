@@ -239,6 +239,48 @@ class DAPClientTests(unittest.TestCase):
             adapter.stop()
 
 
+class LocateDumpIntegrationTests(unittest.TestCase):
+    """#20: locate() must actually quote debug probe dumps in its prompt."""
+
+    def test_locate_prompt_includes_debug_dump(self):
+        from bugfix_loop import nodes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = probe.make_dump(
+                adapter="fake",
+                target="game.py",
+                stopped_reason="exception",
+                breakpoint={"file": "a.py", "line": 3},
+                stack=[{"frame_id": 1, "name": "boom", "file": "a.py", "line": 3}],
+                scopes=[
+                    {
+                        "name": "locals",
+                        "variables": [{"name": "hp", "type": "int", "value": "0"}],
+                    }
+                ],
+            )
+            probe.write_dump(tmp, dump)
+            captured = {}
+
+            class RecordingLLM:
+                def complete(self, system, user, *, json_mode=False):
+                    captured["user"] = user
+                    return '{"hypothesis": "h", "suspects": ["a.py"]}'
+
+            result = nodes.locate(
+                {
+                    "repo": tmp,
+                    "bug": "crash",
+                    "logs": "trace",
+                    "artifacts_dir": tmp,
+                    "_llm": RecordingLLM(),
+                }
+            )
+        self.assertIn("boom", captured["user"])
+        self.assertIn("hp", captured["user"])
+        self.assertIn("debug dumps attached", "\n".join(result["log"]))
+
+
 class VscodeConfigTests(unittest.TestCase):
     def test_creates_both_files(self):
         with tempfile.TemporaryDirectory() as tmp:
