@@ -419,6 +419,44 @@ class BugFixLoopTests(unittest.TestCase):
         )
         self.assertEqual(raw["schema_version"], runner_mod.STATE_SCHEMA_VERSION)
 
+    def test_save_state_error_contract(self):
+        # A non-serialisable view from the framework maps to ValueError...
+        with mock.patch.object(
+            runner_mod._session,
+            "persistable_state",
+            side_effect=runner_mod._session.SessionError("not persistable"),
+        ):
+            with self.assertRaises(ValueError) as raised:
+                runner_mod.save_state(self.home, "bad", {"status": "running"})
+        self.assertIn("not persistable", str(raised.exception))
+        # ...while store failures stay RuntimeError subclasses (CLI exit 1).
+        with mock.patch.object(
+            runner_mod._store,
+            "save_state",
+            side_effect=runner_mod._store.StoreError("disk full"),
+        ):
+            with self.assertRaises(RuntimeError):
+                runner_mod.save_state(self.home, "bad", {"status": "running"})
+
+    def test_oversized_state_is_accepted(self):
+        # The upstream default caps state at 256 KiB; this project's contract
+        # has no cap, so a larger state must round-trip.
+        payload = "x" * 300_000
+        runner_mod.save_state(self.home, "big", {"status": "running", "blob": payload})
+        self.assertEqual(runner_mod.load_state(self.home, "big")["blob"], payload)
+
+    def test_thread_lock_roundtrip(self):
+        thread_id = "lock-roundtrip"
+        with runner_mod.thread_lock(self.home, thread_id):
+            lock_path = runner_mod.thread_lock_path(self.home, thread_id)
+            self.assertTrue(lock_path.is_file())
+            if os.name == "nt":
+                # The upstream Windows implementation writes a NUL byte so
+                # msvcrt.locking has a byte range to lock.
+                self.assertGreater(lock_path.stat().st_size, 0)
+        with runner_mod.thread_lock(self.home, thread_id):  # re-acquire
+            pass
+
     # -- iteration 05: adapters, sandbox ignores, timeout, repeat -------
 
     def test_bugfixignore_excludes_from_sandbox(self):
