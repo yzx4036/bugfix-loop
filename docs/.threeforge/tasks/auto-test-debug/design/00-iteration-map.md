@@ -96,7 +96,7 @@ Track D 文档:      #17（末轮）
 
 ## 8. 进度与重排（2026-12-19）
 
-### 8.1 已实现（代码 + 离线测试全绿，190 tests OK）
+### 8.1 已实现（代码 + 离线测试全绿，214 tests OK）
 
 | 票 | 状态 | 说明 |
 |----|------|------|
@@ -111,19 +111,22 @@ Track D 文档:      #17（末轮）
 | #15 | ✅ 完成 | DAP 客户端 + DAP adapter；CDP 客户端 + adapter（`cdp` extra，websocket-client），已对真实 Node inspector 验证 |
 | #16 | ✅ 完成 | uloop 调试 adapter（pause-point / step / watch / 栈 / 日志归档） |
 | #17 | ✅ 完成 | `docs/adapters.md`（adapter 开发、引擎接入、IDE 边界）+ README 链接 |
-| #22 | ⬜ 新建 | 微信开发者工具 CLI（小程序 automator / 小游戏 log 探针） |
+| #22 | 🟡 第一版 | CLI 封装 / 登录门 / automation 会话 / 小游戏 log 探针已实现；真实 IDE 验收未跑 |
+| #23 | ⬜ 新建 | Unity 项目接入 uloop（#12/#16 的真实环境前置） |
 
 ### 8.2 剩余 backlog
 
-1. #22 微信开发者工具接入
-2. #18-#21 验收实跑：需要真实环境（Unity 编辑器、设备、浏览器、引擎）
+1. #23 Unity uloop 接入（真实编辑器前置）
+2. #22 真实 IDE 验收（扫码登录 + automator）
+3. #18-#21 验收实跑：需要真实环境（Unity 编辑器、设备、浏览器、引擎）
 
-### 8.3 重排（iter-09 ~ iter-10）
+### 8.3 重排（iter-09 ~ iter-11）
 
 | 迭代 | 主题 | 票 | 出轮判据 |
 |------|------|----|----------|
-| iter-09 | 微信开发者工具 | #22（先小程序 automator，再小游戏 log 探针） | #22 验收要点 |
-| iter-10 | 验收实跑 | #18 #19 #20 #21（按真实环境能力） | 对应验收票全绿或明确记录环境缺失 |
+| iter-09 | Unity 真机接入 | #23 → #12/#16 的 Unity 实测（#19/#20 的 Unity 部分） | uloop Ready + 端口 LISTENING；编辑器内 compile/Play/日志可证 |
+| iter-10 | 微信开发者工具验收 | #22（小程序 automator → 小游戏 log 探针） | #22 验收要点 |
+| iter-11 | 全量验收收口 | #18 #19 #20 #21（按真实环境能力）+ #17 收尾 | 对应验收票全绿或明确记录环境缺失 |
 
-依赖：iter-09 独立；iter-10 依赖 adapter 定稿（已完成）与真实环境。
+依赖：iter-09 独立且优先（Unity 是每天在用的引擎）；iter-10 独立，可与 iter-09 并行；iter-11 依赖前两者与真实环境。
 
