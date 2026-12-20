@@ -194,6 +194,22 @@ def _git_ignored(path: Path) -> bool | None:
     return result.returncode == 0
 
 
+def export_values(provider_name=None, model_name=None, env=None) -> dict:
+    """BUGFIX_LLM_* values for one OpenCode provider/model (shared entry)."""
+    env = os.environ if env is None else env
+    config = load_json(opencode_config_path())
+    default_provider, _, default_model = str(config.get("model") or "").partition("/")
+    provider_name = provider_name or default_provider
+    if not provider_name:
+        raise SystemExit("error: no provider selected and opencode.json has no model")
+    model_name = model_name or (
+        default_model if provider_name == default_provider else ""
+    )
+    auth_file = auth_path()
+    auth = load_json(auth_file) if auth_file else {}
+    return build_env(config, auth, provider_name, model_name, env)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Export an OpenCode provider as bugfix-loop .env values."
@@ -204,19 +220,7 @@ def main(argv=None) -> int:
     parser.add_argument("--force", action="store_true", help="overwrite an existing --out file")
     args = parser.parse_args(argv)
 
-    config = load_json(opencode_config_path())
-    default_provider, _, default_model = str(config.get("model") or "").partition("/")
-    provider_name = args.provider or default_provider
-    if not provider_name:
-        raise SystemExit("error: no provider selected and opencode.json has no model")
-    model_name = args.model or (
-        default_model if provider_name == default_provider else ""
-    )
-
-    auth_file = auth_path()
-    auth = load_json(auth_file) if auth_file else {}
-
-    values = build_env(config, auth, provider_name, model_name, os.environ)
+    values = export_values(args.provider, args.model)
 
     out = Path(args.out)
     if out.exists() and not args.force:
