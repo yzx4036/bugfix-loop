@@ -21,6 +21,8 @@ from .tools import (
     check_rel_path,
     extract_keywords,
     grep_repo,
+    parse_patch,
+    patch_real_path,
     patch_target_paths,
     patch_unavailable_reason,
     read_text,
@@ -271,6 +273,7 @@ def verify(state: BugFixState) -> dict:
     if not repo or not patch.strip():
         return {
             "verify_ok": False,
+            "verify_kind": "cannot_prove",
             "verify_output": "nothing to verify: repo or patch is empty",
             "attempts": attempts + 1,
             "log": ["verify: skipped (empty repo or patch)"],
@@ -281,6 +284,7 @@ def verify(state: BugFixState) -> dict:
         # suite green proves nothing.
         return {
             "verify_ok": False,
+            "verify_kind": "cannot_prove",
             "verify_output": "cannot prove fix: no test_cmd configured",
             "attempts": attempts + 1,
             "log": ["verify: cannot_prove_fix (no test_cmd)"],
@@ -293,6 +297,7 @@ def verify(state: BugFixState) -> dict:
     except ValueError as exc:
         return {
             "verify_ok": False,
+            "verify_kind": "environment",
             "verify_output": str(exc),
             "attempts": attempts + 1,
             "log": [f"verify: unknown test adapter {adapter_name!r}"],
@@ -302,6 +307,15 @@ def verify(state: BugFixState) -> dict:
     repeat = int(state.get("repeat") or 1)
 
     repo_path = str(Path(repo).expanduser().resolve())
+    if not Path(repo_path).is_dir():
+        return {
+            "verify_ok": False,
+            "verify_kind": "environment",
+            "verify_output": f"repository is not a directory: {repo}",
+            "attempts": attempts + 1,
+            "log": [f"verify: repository is not a directory: {repo}"],
+            "artifact_manifest": manifest,
+        }
     try:
         with repo_sandbox(
             repo_path, extra_ignores=tuple(state.get("ignore") or ())
@@ -318,6 +332,54 @@ def verify(state: BugFixState) -> dict:
             for rel in targets:
                 safe_repo_path(sandbox_str, rel)
 
+            # A patch that edits a file which does not exist can only fail at
+            # apply time; catch it here with a path hint instead.
+            missing: list[str] = []
+            for entry in parse_patch(patch):
+                # Rename/copy metadata paths are already repo-relative (no -p1).
+                normalize = (
+                    check_rel_path
+                    if entry.kind in ("rename", "copy")
+                    else patch_real_path
+                )
+                for raw, must_exist in (
+                    (entry.old_path, entry.kind != "create"),
+                    (entry.new_path, False),
+                ):
+                    if raw is None:
+                        continue
+                    try:
+                        rel = normalize(raw)
+                    except ValueError:
+                        continue  # rejected above
+                    if must_exist and not (Path(sandbox_str) / rel).exists():
+                        missing.append(rel)
+            if missing:
+                hints = []
+                for rel in dict.fromkeys(missing):
+                    name = Path(rel).name
+                    candidates = []
+                    for path in Path(sandbox_str).rglob(name):
+                        if path.is_file():
+                            candidates.append(path.relative_to(sandbox_str).as_posix())
+                            if len(candidates) >= 3:
+                                break
+                    hint = (
+                        f" (did you mean: {', '.join(candidates)})"
+                        if candidates
+                        else ""
+                    )
+                    hints.append(f"{rel}{hint}")
+                message = "patch target does not exist: " + "; ".join(hints)
+                return {
+                    "verify_ok": False,
+                    "verify_kind": "patch_failed",
+                    "verify_output": message,
+                    "attempts": attempts + 1,
+                    "log": [f"verify: {message}"],
+                    "artifact_manifest": manifest,
+                }
+
             code, output = test_adapter(
                 test_cmd, cwd=sandbox_str, timeout=timeout, max_output=None
             )
@@ -326,6 +388,7 @@ def verify(state: BugFixState) -> dict:
             if code == 0:
                 return {
                     "verify_ok": False,
+                    "verify_kind": "cannot_prove",
                     "verify_output": tail(output),
                     "attempts": attempts + 1,
                     "log": ["verify: cannot_prove_fix (defect test is green before the patch)"],
@@ -339,6 +402,7 @@ def verify(state: BugFixState) -> dict:
                 # system `patch` this is an explicit failure, never a green.
                 return {
                     "verify_ok": False,
+                    "verify_kind": "environment",
                     "verify_output": f"{pre_output}\ncannot prove fix: {patch_problem}",
                     "attempts": attempts + 1,
                     "log": [
@@ -355,6 +419,7 @@ def verify(state: BugFixState) -> dict:
             if code != 0:
                 return {
                     "verify_ok": False,
+                    "verify_kind": "patch_failed",
                     "verify_output": (
                         f"{pre_output}\npatch failed (exit {code}):\n{apply_output}"
                     ),
@@ -373,6 +438,7 @@ def verify(state: BugFixState) -> dict:
                 if code != 0:
                     return {
                         "verify_ok": False,
+                        "verify_kind": "test_failed",
                         "verify_output": tail(output),
                         "attempts": attempts + 1,
                         "log": log + [f"verify: post-patch build failed (exit={code})"],
@@ -409,14 +475,27 @@ def verify(state: BugFixState) -> dict:
                 )
             return {
                 "verify_ok": ok,
+                "verify_kind": "ok" if ok else "test_failed",
                 "verify_output": tail(output),
                 "attempts": attempts + (0 if ok else 1),
                 "log": log,
                 "artifact_manifest": manifest,
             }
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        # Environment failure (disk full, permissions...): explicitly NOT a
+        # product defect, so the escalation report can say so.
         return {
             "verify_ok": False,
+            "verify_kind": "environment",
+            "verify_output": f"verify environment failure (not a product defect): {exc}",
+            "attempts": attempts + 1,
+            "log": [f"verify: environment failure (not a product defect): {exc}"],
+            "artifact_manifest": manifest,
+        }
+    except ValueError as exc:
+        return {
+            "verify_ok": False,
+            "verify_kind": "patch_failed",
             "verify_output": f"verify failed: {exc}",
             "attempts": attempts + 1,
             "log": [f"verify: unsafe or unreadable patch/repo: {exc}"],
@@ -491,10 +570,23 @@ def finalize(state: BugFixState) -> dict:
     }
 
 
+#: Human labels for ``verify_kind`` in the escalation report.
+_VERIFY_KIND_LABELS = {
+    "ok": "验证通过",
+    "test_failed": "补丁后测试仍失败",
+    "patch_failed": "补丁不可应用",
+    "cannot_prove": "无法证明修复（测试不区分缺陷或缺少 test_cmd）",
+    "environment": "验证环境异常（非产品缺陷）",
+}
+
+
 def escalate(state: BugFixState) -> dict:
+    kind = state.get("verify_kind") or ""
+    label = _VERIFY_KIND_LABELS.get(kind, "未知（旧线程无分类）")
     report = (
         f"# Bugfix escalated: {state.get('task_id', '?')}\n"
         f"- attempts: {state.get('attempts', 0)}/{state.get('max_attempts', DEFAULT_MAX_ATTEMPTS)}\n"
+        f"- verify kind: {label}" + (f" ({kind})" if kind else "") + "\n"
         f"- last verify output:\n```\n{state.get('verify_output', '')[-4000:]}\n```\n"
         f"- review notes: {state.get('review_notes', '')}\n"
     )

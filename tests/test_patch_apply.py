@@ -366,6 +366,73 @@ class VerifySandboxTests(unittest.TestCase):
         state.update(overrides)
         return nodes.verify(state)
 
+    def test_verify_kind_ok_on_red_then_green(self):
+        result = self.verify_state()
+        self.assertTrue(result["verify_ok"], result)
+        self.assertEqual(result["verify_kind"], "ok")
+
+    def test_environment_failure_is_not_a_product_failure(self):
+        with mock.patch.object(
+            nodes, "repo_sandbox", side_effect=OSError("No space left on device")
+        ):
+            result = self.verify_state()
+        self.assertFalse(result["verify_ok"])
+        self.assertEqual(result["verify_kind"], "environment")
+        self.assertIn("not a product defect", result["verify_output"])
+        self.assertTrue(
+            any("not a product defect" in line for line in result["log"]),
+            result["log"],
+        )
+
+    def test_patch_target_missing_reports_the_real_path(self):
+        (self.repo / "src" / "nodes").mkdir()
+        (self.repo / "src" / "nodes" / "views.py").write_text("x = 1\n", encoding="utf-8")
+        patch = (
+            "diff --git a/src/views.py b/src/views.py\n"
+            "--- a/src/views.py\n"
+            "+++ b/src/views.py\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        )
+        result = self.verify_state(patch=patch, patch_files=["src/views.py"])
+        self.assertFalse(result["verify_ok"])
+        self.assertEqual(result["verify_kind"], "patch_failed")
+        self.assertIn("patch target does not exist", result["verify_output"])
+        self.assertIn("src/nodes/views.py", result["verify_output"])
+
+    def test_repo_that_is_not_a_directory_is_an_environment_failure(self):
+        file_path = self.root / "not-a-repo.txt"
+        file_path.write_text("x", encoding="utf-8")
+        result = self.verify_state(repo=str(file_path))
+        self.assertEqual(result["verify_kind"], "environment")
+        self.assertIn("not a directory", result["verify_output"])
+
+    def test_rename_missing_source_is_reported(self):
+        (self.repo / "newname.txt").write_text("x\n", encoding="utf-8")
+        patch = (
+            "diff --git a/old.txt b/newname.txt\n"
+            "rename from old.txt\n"
+            "rename to newname.txt\n"
+        )
+        result = self.verify_state(patch=patch, patch_files=[])
+        self.assertEqual(result["verify_kind"], "patch_failed")
+        self.assertIn("old.txt", result["verify_output"])
+
+    def test_escalation_report_names_the_failure_kind(self):
+        result = nodes.escalate(
+            {
+                "task_id": "t",
+                "attempts": 1,
+                "max_attempts": 2,
+                "verify_kind": "environment",
+                "verify_output": "boom",
+                "artifacts_dir": str(self.root),
+            }
+        )
+        self.assertIn("验证环境异常", result["report"])
+        self.assertIn("environment", result["report"])
+
     def snapshot(self, root=None) -> dict:
         root = Path(root or self.repo)
         result = {}

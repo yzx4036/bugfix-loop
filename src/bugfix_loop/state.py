@@ -26,6 +26,7 @@ class BugFixState(TypedDict, total=False):
     repeat: int                    # post-patch test must pass this many times in a row
     ignore: list[str]              # extra sandbox/grep ignores (globs, project config)
     artifact_globs: list[str]      # files matched in the sandbox are archived per run
+    verify_kind: str              # ok | test_failed | patch_failed | cannot_prove | environment
 
     # --- runtime control ---
     mode: str                      # "fix" | "finalize" | "rework"（入口控制）
