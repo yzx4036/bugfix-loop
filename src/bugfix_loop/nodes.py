@@ -33,6 +33,11 @@ from .tools import (
 
 DEFAULT_MAX_ATTEMPTS = 3
 
+#: Bounds for the source evidence carried from locate to fix.
+MAX_EVIDENCE_FILES = 5
+MAX_EVIDENCE_CHARS = 12_000
+SNIPPET_CHARS = 4_000
+
 
 # --------------------------------------------------------------------------- #
 # helpers
@@ -138,13 +143,38 @@ def locate(state: BugFixState) -> dict:
         if len(hits) >= 30:
             break
     evidence_lines = [f"{h['file']}:{h['line']}: {h['text']}" for h in hits[:30]]
-    snippets = []
-    for rel in dict.fromkeys(h["file"] for h in hits[:5]):
+    # Evidence is kept in state (not only in this prompt) so the fix node can
+    # read real source instead of inventing paths and hunk context (#29).
+    evidence: list[dict] = []
+    for raw_rel in dict.fromkeys(h["file"] for h in hits):
+        if len(evidence) >= MAX_EVIDENCE_FILES:
+            break
+        rel = Path(raw_rel).as_posix()  # one separator style for the LLM
         try:
             path = safe_repo_path(repo, rel)
         except ValueError:
             continue
-        snippets.append(f"--- {rel} ---\n{read_text(path, 4000)[:4000]}")
+        evidence.append(
+            {
+                "file": rel,
+                "lines": [
+                    h["line"] for h in hits if Path(h["file"]).as_posix() == rel
+                ][:5],
+                "snippet": read_text(path, SNIPPET_CHARS)[:SNIPPET_CHARS],
+            }
+        )
+    blocks: list[str] = []
+    used = 0
+    for item in evidence:
+        block = (
+            f"--- {item['file']} (hits: {item['lines']}) ---\n{item['snippet']}"
+        )
+        remaining = MAX_EVIDENCE_CHARS - used
+        if remaining <= 0:
+            break
+        block = block[:remaining]
+        blocks.append(block)
+        used += len(block)
     system = (
         "[locate] You localise bugs in a repository. "
         "Reply with JSON: {\"hypothesis\": str, \"suspects\": [relative file paths], \"evidence\": [str]}"
@@ -152,7 +182,7 @@ def locate(state: BugFixState) -> dict:
     user = (
         f"Bug: {state.get('bug')}\nLogs: {state.get('logs', '')[:2000]}\n"
         f"Grep hits:\n" + "\n".join(evidence_lines[:30]) +
-        "\n\nFile snippets:\n" + "\n\n".join(snippets)[:12_000]
+        "\n\nFile snippets:\n" + "\n\n".join(blocks)
     )
     artifacts_dir = state.get("artifacts_dir") or ""
     debug_text = debug_context(artifacts_dir) if artifacts_dir else ""
@@ -163,9 +193,11 @@ def locate(state: BugFixState) -> dict:
     return {
         "hypothesis": data.get("hypothesis", ""),
         "suspects": suspects or state.get("suspects", []),
+        "locate_evidence": evidence,
         "log": [
             f"locate: {len(hits)} grep hits"
             + (", debug dumps attached" if debug_text else "")
+            + f", evidence={len(evidence)} file(s)"
             + f", suspects={suspects[:3]}"
         ],
     }
@@ -194,12 +226,26 @@ def fix(state: BugFixState) -> dict:
     llm: LLM = state["_llm"]  # type: ignore[typeddict-item]
     system = (
         "[fix] You are a senior game-client engineer. Produce a minimal patch. "
+        "Only modify files that exist in the repository; never invent paths. "
         "Reply with one fenced ```diff block (unified diff) and nothing else."
     )
+    evidence_blocks: list[str] = []
+    used = 0
+    for item in state.get("locate_evidence") or []:
+        remaining = MAX_EVIDENCE_CHARS - used
+        if remaining <= 0:
+            break
+        block = (
+            f"--- {item.get('file')} ---\n{item.get('snippet', '')}"
+        )[:remaining]
+        evidence_blocks.append(block)
+        used += len(block)
+    evidence_text = "\n\n".join(evidence_blocks) or "(none)"
     user = (
         f"Bug: {state.get('bug')}\nHypothesis: {state.get('hypothesis', '')}\n"
         f"Repro:\n{state.get('repro', '')[:3000]}\n"
         f"Suspects: {state.get('suspects', [])}\n"
+        f"Source evidence (real files):\n{evidence_text}\n"
         f"Previous verification failure:\n{state.get('verify_output', '')[-3000:]}"
     )
     text = llm.complete(system, user)

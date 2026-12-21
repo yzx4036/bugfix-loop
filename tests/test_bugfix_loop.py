@@ -619,6 +619,45 @@ class BugFixLoopTests(unittest.TestCase):
             [entry["path"] for entry in manifest],
         )
 
+    def test_locate_evidence_feeds_fix_prompt(self):
+        from bugfix_loop import nodes
+
+        state = {
+            "repo": str(self.repo),
+            "bug": "IndexError in score() when records is empty",
+            "logs": "IndexError: list index out of range",
+            "_llm": self.llm,
+        }
+        located = nodes.locate(state)
+        evidence = located.get("locate_evidence") or []
+        self.assertTrue(evidence, located)
+        self.assertLessEqual(len(evidence), nodes.MAX_EVIDENCE_FILES)
+        files = [item["file"] for item in evidence]
+        self.assertIn("src/compute.py", files)
+        compute = next(item for item in evidence if item["file"] == "src/compute.py")
+        self.assertIn("def score", compute["snippet"])
+
+        captured = {}
+
+        class RecordingLLM:
+            def complete(self, system, user, *, json_mode=False):
+                captured["system"] = system
+                captured["user"] = user
+                return (
+                    "```diff\n"
+                    "--- a/src/compute.py\n"
+                    "+++ b/src/compute.py\n"
+                    "@@ -1 +1 @@\n"
+                    "-x\n"
+                    "+y\n"
+                    "```"
+                )
+
+        nodes.fix({**state, **located, "_llm": RecordingLLM()})
+        self.assertIn("never invent paths", captured["system"])
+        self.assertIn("Source evidence (real files):", captured["user"])
+        self.assertIn("def score", captured["user"])
+
     def test_task_numeric_fields_are_validated(self):
         from bugfix_loop.runner import load_task
 

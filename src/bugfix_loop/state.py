@@ -39,6 +39,7 @@ class BugFixState(TypedDict, total=False):
     category: str                  # engine-crash | logic | asset | perf | build
     severity: str                  # low | medium | high
     suspects: list[str]            # candidate files
+    locate_evidence: list[dict]    # {file, lines, snippet} read by locate, used by fix
     hypothesis: str
     repro: str                     # reproduction snippet / steps
 
