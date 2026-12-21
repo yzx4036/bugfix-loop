@@ -604,6 +604,11 @@ def _save_failure_snapshot(
 # view, result projection, thread lock, atomic state writes) are the
 # framework's.
 
+def _opencode_session_id() -> str:
+    """Session id injected by OpenCode's shell tool (empty outside OpenCode)."""
+    return (os.environ.get("OPENCODE_SESSION_ID") or "").strip()
+
+
 def run_task(
     task_path: str | Path,
     home: str | Path = ".",
@@ -611,8 +616,13 @@ def run_task(
     auto_approve: bool = False,
     max_attempts: int | None = None,
     llm=None,
+    session_id: str | None = None,
 ) -> dict:
-    """Run one task to a terminal state (or the human gate) and persist it."""
+    """Run one task to a terminal state (or the human gate) and persist it.
+
+    ``session_id`` records the OpenCode session that launched the run so the
+    TUI plugin can attribute the thread (default: ``OPENCODE_SESSION_ID``).
+    """
     task = load_task(task_path)
     task = _apply_project_config(task, load_project_config(task.get("repo") or "."))
     _check_task_types(task)
@@ -642,6 +652,14 @@ def run_task(
             "artifacts": [],
             "log": [],
         }
+        # Attribution is written from trusted sources only: a task.json field
+        # must never impersonate an OpenCode session (review rev22, M1).
+        state.pop("session_id", None)
+        recorded_session = _opencode_session_id() if session_id is None else session_id.strip()
+        if recorded_session:
+            state["session_id"] = recorded_session
+        # The plugin compares this absolute path; task repo may stay "." (M5).
+        state["project_dir"] = str(Path(task.get("repo") or ".").expanduser().resolve())
         # Checkpoint the thread before the graph runs so a crash mid-invoke
         # still leaves something on disk (overwritten by the failure snapshot).
         save_state(home, thread_id, state)

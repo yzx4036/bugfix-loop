@@ -359,6 +359,45 @@ class BugFixLoopTests(unittest.TestCase):
         state_file = self.home / ".bugfix-loop" / "threads" / result["thread_id"] / "state.json"
         self.assertTrue(state_file.is_file())
 
+    @requires_patch
+    def test_run_records_the_opencode_session_id(self):
+        with mock.patch.dict(os.environ, {"OPENCODE_SESSION_ID": "ses_demo123"}):
+            recorded = run_task(self.write_task(), home=self.home, llm=self.llm)
+        self.assertEqual(
+            self.thread_state(recorded["thread_id"])["session_id"], "ses_demo123"
+        )
+        explicit = run_task(
+            self.write_task(), home=self.home, llm=self.llm, session_id="ses_explicit"
+        )
+        self.assertEqual(
+            self.thread_state(explicit["thread_id"])["session_id"], "ses_explicit"
+        )
+
+    @requires_patch
+    def test_run_without_opencode_session_omits_the_field(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("OPENCODE_SESSION_ID", None)
+            result = run_task(self.write_task(), home=self.home, llm=self.llm)
+        self.assertNotIn("session_id", self.thread_state(result["thread_id"]))
+
+    @requires_patch
+    def test_task_json_cannot_impersonate_a_session(self):
+        task = json.loads(Path(self.write_task()).read_text(encoding="utf-8"))
+        task["session_id"] = "ses_victim"
+        path = self.root / "evil-task.json"
+        path.write_text(json.dumps(task), encoding="utf-8")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("OPENCODE_SESSION_ID", None)
+            result = run_task(str(path), home=self.home, llm=self.llm)
+        self.assertNotIn("session_id", self.thread_state(result["thread_id"]))
+
+    @requires_patch
+    def test_project_dir_is_recorded_absolute(self):
+        result = run_task(self.write_task(), home=self.home, llm=self.llm)
+        project_dir = Path(self.thread_state(result["thread_id"])["project_dir"])
+        self.assertTrue(project_dir.is_absolute())
+        self.assertEqual(project_dir, self.repo.resolve())
+
     # -- iteration 05: state schema versioning -------------------------
 
     def _write_raw_state(self, thread_id, state):

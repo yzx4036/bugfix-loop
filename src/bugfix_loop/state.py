@@ -33,6 +33,8 @@ class BugFixState(TypedDict, total=False):
     phase: str                     # 当前节点名（框架引擎记账）
     attempts: int
     thread_id: str                 # persisted thread identifier (resume / inspect)
+    session_id: str                # OpenCode session that launched this run (plugin attribution)
+    project_dir: str               # absolute repo path (attribution fallback for repo=".")
     artifacts_dir: str             # thread artifact directory (repro / patch / report)
 
     # --- analysis ---
