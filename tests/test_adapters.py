@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -197,6 +198,116 @@ class DeviceAdapterTests(unittest.TestCase):
             )
         self.assertEqual(code, 0, output)
         self.assertEqual(len(self._records()), 1)
+
+    def test_device_lock_path_is_stable_under_concurrency(self):
+        # The writability probe used to race on one file name: concurrent
+        # callers fell back to the temp dir, splitting the device lock.
+        program_data = self.root / "programdata"
+        program_data.mkdir()
+        paths = []
+        errors = []
+
+        def probe():
+            try:
+                for _ in range(20):
+                    paths.append(adapters_mod.device_lock_path("emulator-5554"))
+            except Exception as exc:  # noqa: BLE001 - must fail the test
+                errors.append(exc)
+
+        environ = {k: v for k, v in os.environ.items() if k != "BUGFIX_DEVICE_LOCK_DIR"}
+        environ["PROGRAMDATA"] = str(program_data)
+        with mock.patch.dict(os.environ, environ, clear=True):
+            threads = [threading.Thread(target=probe) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(paths), 160)
+        self.assertEqual(len(set(paths)), 1, sorted({str(p) for p in paths}))
+        self.assertEqual(paths[0].parent, program_data / "bugfix-loop" / "device-locks")
+
+    def test_device_lock_root_probes_once_per_root(self):
+        program_data = self.root / "pd-cache"
+        program_data.mkdir()
+        environ = {k: v for k, v in os.environ.items() if k != "BUGFIX_DEVICE_LOCK_DIR"}
+        environ["PROGRAMDATA"] = str(program_data)
+        fixed = uuid.UUID(int=0)
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(
+            adapters_mod.uuid, "uuid4", side_effect=lambda: fixed
+        ) as generator:
+            first = adapters_mod.device_lock_path("x")
+            second = adapters_mod.device_lock_path("x")
+        self.assertEqual(generator.call_count, 1)  # cached: no second probe
+        self.assertEqual(first, second)
+        self.assertEqual(first.parent, program_data / "bugfix-loop" / "device-locks")
+
+    def test_device_lock_root_retries_after_a_transient_failure(self):
+        program_data = self.root / "pd-transient"
+        program_data.mkdir()
+        environ = {k: v for k, v in os.environ.items() if k != "BUGFIX_DEVICE_LOCK_DIR"}
+        environ["PROGRAMDATA"] = str(program_data)
+        real_write_text = Path.write_text
+        calls = {"n": 0}
+
+        def flaky_write(self_path, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError("transient")
+            return real_write_text(self_path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(
+            Path, "write_text", flaky_write
+        ), mock.patch.object(adapters_mod.time, "monotonic", return_value=1000.0) as clock:
+            fallback = Path(tempfile.gettempdir()) / "bugfix-device-locks"
+            first = adapters_mod.device_lock_path("x")
+            self.assertEqual(first.parent, fallback)
+            # within the TTL the failure is remembered, no repeated probing
+            second = adapters_mod.device_lock_path("x")
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(second, first)
+            # after the TTL it retries and can recover the machine-wide root
+            clock.return_value = 1000.0 + 61
+            third = adapters_mod.device_lock_path("x")
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(third.parent, program_data / "bugfix-loop" / "device-locks")
+
+    def test_device_lock_probe_failure_leaves_no_file(self):
+        program_data = self.root / "pd-cleanup"
+        program_data.mkdir()
+        environ = {k: v for k, v in os.environ.items() if k != "BUGFIX_DEVICE_LOCK_DIR"}
+        environ["PROGRAMDATA"] = str(program_data)
+        real_unlink = Path.unlink
+        calls = {"n": 0}
+
+        def flaky_unlink(self_path, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError("first unlink fails")
+            return real_unlink(self_path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(
+            Path, "unlink", flaky_unlink
+        ):
+            path = adapters_mod.device_lock_path("x")
+        self.assertEqual(path.parent, program_data / "bugfix-loop" / "device-locks")
+        leftovers = list((program_data / "bugfix-loop" / "device-locks").glob(".probe-*"))
+        self.assertEqual(leftovers, [])
+
+    def test_probe_never_removes_a_directory_it_did_not_create(self):
+        # TOCTOU: exists() says "absent" but the mkdir then finds the directory
+        # (another process won the race). It must survive our cleanup.
+        program_data = self.root / "pd-pre"
+        lock_dir = program_data / "bugfix-loop" / "device-locks"
+        lock_dir.mkdir(parents=True)
+        environ = {k: v for k, v in os.environ.items() if k != "BUGFIX_DEVICE_LOCK_DIR"}
+        environ["PROGRAMDATA"] = str(program_data)
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(
+            Path, "exists", return_value=False
+        ), mock.patch.object(Path, "write_text", side_effect=PermissionError("ro")):
+            path = adapters_mod.device_lock_path("x")
+        self.assertEqual(path.parent, Path(tempfile.gettempdir()) / "bugfix-device-locks")
+        self.assertTrue(lock_dir.is_dir())  # not ours to delete
 
     def test_hdc_adapter_rejects_missing_device(self):
         with self._env(FAKE_HDC_DEVICE=""):

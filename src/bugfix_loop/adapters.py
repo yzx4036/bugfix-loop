@@ -24,7 +24,9 @@ import re
 import shlex
 import shutil
 import tempfile
+import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable
@@ -291,30 +293,73 @@ _HDC_TOKEN = re.compile(r"^\s*hdc\b", re.I)
 _ADB_TOKEN = re.compile(r"^\s*adb\b", re.I)
 
 
-def device_lock_path(serial: str) -> Path:
-    """Machine-global lock file for one device serial."""
-    override = os.environ.get(DEVICE_LOCK_DIR_ENV, "").strip()
-    if override:
-        root = Path(override)
-    else:
-        # Windows temp is per-user: prefer ProgramData for a machine-wide
-        # scope, falling back to the temp dir when it is not writable.
-        root = Path(tempfile.gettempdir()) / "bugfix-device-locks"
-        program_data = os.environ.get("PROGRAMDATA", "").strip()
-        if program_data:
-            candidate = Path(program_data) / "bugfix-loop" / "device-locks"
+#: Probed lock roots per PROGRAMDATA value. The probe writes a file, so it
+#: must run once per process: concurrent probes with one fixed name used to
+#: delete each other's file and split one device across two lock directories.
+#: Values are (root, expiry); expiry is None for a usable root and a short TTL
+#: after a failed probe, so a transient failure is retried, not frozen.
+_DEVICE_LOCK_ROOTS: dict[str, tuple[Path, float | None]] = {}
+_DEVICE_LOCK_ROOTS_GUARD = threading.Lock()
+_DEVICE_LOCK_FALLBACK_TTL_S = 60.0
+
+
+def _probe_device_lock_root(program_data: str) -> tuple[Path, float | None]:
+    """Probe writability once: (root, expiry)."""
+    fallback = Path(tempfile.gettempdir()) / "bugfix-device-locks"
+    if not program_data:
+        return fallback, None
+    candidate = Path(program_data) / "bugfix-loop" / "device-locks"
+    created_here = False
+    probe = candidate / f".probe-{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        try:
+            candidate.mkdir(parents=True)
+            created_here = True
+        except FileExistsError:
+            pass  # another process/thread created it: never ours to remove
+        probe.write_text("", encoding="utf-8")
+        return candidate, None  # writable: use it for the rest of the process
+    except OSError:
+        # Do not freeze a transient failure: retry after a short TTL.
+        return fallback, time.monotonic() + _DEVICE_LOCK_FALLBACK_TTL_S
+    finally:
+        # The probe may fail to delete once (antivirus, indexer): retry before
+        # giving up, so a failed probe leaves no file behind (rev28 M1).
+        for _ in range(2):
             try:
-                candidate.mkdir(parents=True, exist_ok=True)
-                # mkdir(exist_ok=True) succeeds on an existing read-only dir,
-                # so prove writability before committing to the location.
-                probe = candidate / f".probe-{os.getpid()}"
-                probe.write_text("", encoding="utf-8")
                 probe.unlink()
-                root = candidate
+                break
+            except OSError:
+                continue
+        if created_here:
+            try:
+                candidate.rmdir()  # only succeeds when still empty
             except OSError:
                 pass
+
+
+def _device_lock_root() -> Path:
+    """Machine-global lock directory (probed at most once per TTL)."""
+    override = os.environ.get(DEVICE_LOCK_DIR_ENV, "").strip()
+    if override:
+        return Path(override)  # never cached: tests and users switch it freely
+    program_data = os.environ.get("PROGRAMDATA", "").strip()
+    now = time.monotonic()
+    with _DEVICE_LOCK_ROOTS_GUARD:
+        cached = _DEVICE_LOCK_ROOTS.get(program_data)
+        if cached is not None:
+            root, expiry = cached
+            if expiry is None or now < expiry:
+                return root
+        root, expiry = _probe_device_lock_root(program_data)
+        _DEVICE_LOCK_ROOTS[program_data] = (root, expiry)
+        return root
+
+
+def device_lock_path(serial: str) -> Path:
+    """Machine-global lock file for one device serial."""
     digest = hashlib.sha256(serial.encode("utf-8")).hexdigest()[:16]
-    return root / f"device-{digest}.lock"
+    return _device_lock_root() / f"device-{digest}.lock"
 
 
 def _device_lock(serial: str, timeout: float):
