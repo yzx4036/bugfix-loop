@@ -256,12 +256,14 @@ class OpencodeConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.mapping()
 
-    def test_get_llm_builds_the_client_without_leaking_the_key(self):
+    def test_get_llm_uses_the_local_opencode_server(self):
+        self.write_config({"model": "alpha/m1"})
         stdout, stderr = io.StringIO(), io.StringIO()
         environ = {
             "OPENCODE_CONFIG_DIR": str(self.config_dir),
             "BUGFIX_LLM_PROVIDER": "opencode",
-            "ALPHA_KEY": SENTINEL,
+            "LOOP_OPENCODE_SERVER_URL": "http://127.0.0.1:9999",
+            "LOOP_OPENCODE_AUTH": "Basic abc",
         }
         before = dict(os.environ)
         with mock.patch.dict(os.environ, environ), contextlib.redirect_stdout(
@@ -269,29 +271,20 @@ class OpencodeConfigTests(unittest.TestCase):
         ), contextlib.redirect_stderr(stderr):
             llm = llm_mod.get_llm()
         self.assertEqual(dict(os.environ), before)  # nothing written back
-        self.assertTrue(hasattr(llm, "complete"))
-        self.assertEqual(llm.extra_headers, {})  # non-OpenCode host
-        self.assertEqual(llm.base_url, "https://alpha.example/v1")
-        self.assertEqual(llm.model, "m1")
-        self.assertNotIn(SENTINEL, stdout.getvalue() + stderr.getvalue())
+        self.assertEqual(type(llm).__name__, "OpenCodeServerLLM")
+        self.assertEqual(llm.base_url, "http://127.0.0.1:9999")
+        self.assertEqual(llm.model.provider_id, "alpha")
+        self.assertEqual(llm.model.model_id, "m1")
 
-    def test_get_llm_adds_gateway_headers_for_opencode_go(self):
-        self.write_config({"model": "opencode-go/subq"})
-        self.write_auth({"opencode-go": {"type": "api", "key": SENTINEL}})
-        environ = {
-            "OPENCODE_CONFIG_DIR": str(self.config_dir),
-            "BUGFIX_LLM_PROVIDER": "opencode",
-            "BUGFIX_LLM_SESSION_ID": "session-1",
-        }
-        with mock.patch.dict(os.environ, environ), mock.patch.object(
-            opencode_config, "find_auth", return_value=self.auth_path
-        ):
-            llm = llm_mod.get_llm()
+    def test_service_auth_is_basic_from_registration(self):
+        import base64
+
+        registration = {"hostname": "127.0.0.1", "password": "secret-pw"}
+        with mock.patch.dict(os.environ, {"LOOP_OPENCODE_AUTH": ""}):
+            auth = llm_mod._service_auth(registration)
         self.assertEqual(
-            llm.base_url, opencode_config.KNOWN_BASE_URLS["opencode-go"]
+            auth, "Basic " + base64.b64encode(b"opencode:secret-pw").decode()
         )
-        self.assertEqual(llm.extra_headers["x-opencode-session"], "session-1")
-        self.assertTrue(llm.extra_headers["User-Agent"])
 
 
 if __name__ == "__main__":
