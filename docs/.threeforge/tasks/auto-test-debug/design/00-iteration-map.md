@@ -114,8 +114,8 @@ Track D 文档:      #17（末轮）
 | #22 | 🟡 第一版 | CLI 封装 / 登录门 / automation 会话 / 小游戏 log 探针已实现；真实 IDE 验收未跑 |
 | #23 | ✅ 关闭 | Unity 项目接入 uloop（预检 + 文档 + 真实 pause-point） |
 | #24 | ✅ 完成 | `BUGFIX_LLM_PROVIDER=opencode`（含 opencode-go 网关 header），真实订阅冒烟通过 |
-| #25 | 🟡 数据层 | `opencode-plugin/`：KV store + collector，5 个 node 测试；TUI 渲染待 #27 |
-| #27 | ⬜ 新建 | TUI 侧边栏插件预研与设计 |
+| #25 | ✅ 完成 | `opencode-plugin/`：数据层 + 视图 + TUI 侧边栏/详情/选择/折叠；node 33 测试；T9 实机验收通过（2026-12-21） |
+| #27 | ✅ 预研完成 | TUI 插件 SDK 实证 + 设计定稿（`opencode-plugin/docs/design.md`）：`sidebar.content`，轮询默认 10s 可配置 |
 | #28 | ✅ 迁上游关闭 | provider 登录验证；上游 loop-graph-core 已交付（63d8632），本仓 #28 已关闭 |
 | #29 | ⬜ 新建 | 修复阶段缺源码上下文导致补丁幻觉（两轮不收敛） |
 | #30 | ⬜ 新建 | 项目定位与可行性（per-task DAG + 自主 loop agent） |
@@ -125,7 +125,7 @@ Track D 文档:      #17（末轮）
 
 ### 8.2 剩余 backlog（按优先级）
 
-1. #25/#27 OpenCode 插件模块与 TUI 预研（数据层已完成：`opencode-plugin/`，5 node 测试）
+1. #25 OpenCode 插件 UI 原型（#27 预研已完成：数据层 5 node 测试；原型 = `sidebar.content` 只读列表 + `session.panel` 详情 + 10s 节流轮询，任务 T1-T9）
 2. #29 补丁幻觉：源码上下文与路径事实约束
 3. #22 微信开发者工具真实验收（IDE 已登录；automator 首动作超时待查）
 4. #10 #11 #13 #19 #21 验收 demo 实跑（`acceptance/` 已固化）
