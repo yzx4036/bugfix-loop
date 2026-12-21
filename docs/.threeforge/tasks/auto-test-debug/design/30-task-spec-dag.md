@@ -115,7 +115,7 @@ state["shared_history"]: list[dict]      # [{seq, node, patch}]
 
 - [ ] 同一 CLI 对两个不同项目可跑不同 DAG（记录在 state 里可查）
 - [x] 任务模型是独立类，字段有类型与校验，但 task.json 仍兼容
-- [ ] locate 阶段能自主发起一次 debug probe 并把 dump 纳入证据（P3）
+- [x] locate 阶段能自主发起一次 debug probe 并把 dump 纳入证据（P3：`investigate` 阶段，`tool_agent.py`）
 
 ## 7. 测试计划
 

@@ -127,7 +127,7 @@ Track D 文档:      #17（末轮）
 
 1. #30 验收实跑：两个不同项目使用不同 DAG（state 可查）、项目配置覆盖 DAG
 2. #22 微信开发者工具：automator 与 IDE 2.02 协议不兼容（已取证记录）；等更旧 IDE 或官方替代方案
-3. #30 P3 工具循环：等上游 loop-graph-core#9 落地
+3. #30 P3 工具循环：上游 `tool_loop` 已就绪，可在 locate 接入 grep/read/probe
 
 ### 8.3 重排（iter-12 ~ iter-22）
 
@@ -143,7 +143,7 @@ Track D 文档:      #17（末轮）
 | ~~iter-19~~ | ~~#30 P2 实现~~ | ~~#30~~ | ✅ 完成（2026-12-21，c04374a）：DAG 可配置 + 校验 + 共享黑板；rev33 go |
 | ~~iter-20~~ | ~~DAG 验收实跑~~ | ~~#30~~ | ✅ 完成（2026-12-21）：两项目不同 DAG（task vs 项目配置）实跑，7 项检查 PASS；rev34 adjust → rev35 go |
 | iter-21 | 微信自动化复开 | #22 | automator 兼容方案落地，或正式降级为 log 探针 |
-| iter-22 | 工具循环（上游门控） | #30 P3 | loop-graph-core#9 落地后接入 grep/probe/test adapter |
+| ~~iter-22~~ | ~~工具循环接入（P3）~~ | ~~#30 P3~~ | ✅ 完成（2026-12-21）：`tool_agent.py`（grep/read_file/probe 工具循环 + investigate 阶段）；rev36 adjust → rev37 adjust → rev38 go；全量 296 tests OK |
 
 依赖：iter-20 全本地；iter-21 需要 IDE 或小游戏运行环境；iter-22 依赖上游。
 
