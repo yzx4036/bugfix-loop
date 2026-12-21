@@ -103,10 +103,10 @@ Track D 文档:      #17（末轮）
 | #7 | ✅ 完成 | schema 版本化与迁移 |
 | #8 | ✅ 完成 | adapter 框架、`.bugfixignore`、`test_timeout`、`repeat`、`.bugfix-loop.toml` |
 | #9 | ✅ 完成 | 产物归档 + inspect manifest |
-| #10 | 🟡 已实现 | `playwright` adapter + fake 测试；真实浏览器验收未跑 |
-| #11 | 🟡 已实现 | `godot-headless` adapter；真实 Godot 验收未跑 |
+| #10 | ✅ 完成 | `playwright` adapter + 真实 Chromium 验收（红→绿、report/test-results 归档、端口释放） |
+| #11 | ✅ 完成 | `godot-headless` adapter + 真实 Godot 4.8 验收（`calc.gd` 红→绿） |
 | #12 | 🟡 部分 | `unity-batchmode` adapter 完成；编辑器内 Play Mode 与沙箱模型冲突，归入调试/人工验证 |
-| #13 | 🟡 已实现 | `hdc`/`adb` adapter + 机器级设备锁；hdc 真机冒烟通过 |
+| #13 | ✅ 完成 | `hdc`/`adb` adapter + 机器级设备锁；真机四判据全部通过，并修复并发探测导致的锁分裂 |
 | #14 | ✅ 完成 | probe 框架、dump schema、locate 集成、VS Code 配置生成 |
 | #15 | ✅ 完成 | DAP 客户端 + DAP adapter；CDP 客户端 + adapter（`cdp` extra，websocket-client），已对真实 Node inspector 验证 |
 | #16 | ✅ 完成 | uloop 调试 adapter（pause-point / step / watch / 栈 / 日志归档） |
@@ -117,30 +117,30 @@ Track D 文档:      #17（末轮）
 | #25 | ✅ 完成 | `opencode-plugin/`：数据层 + 视图 + TUI 侧边栏/详情/选择/折叠；node 33 测试；T9 实机验收通过（2026-12-21） |
 | #27 | ✅ 预研完成 | TUI 插件 SDK 实证 + 设计定稿（`opencode-plugin/docs/design.md`）：`sidebar.content`，轮询默认 10s 可配置 |
 | #28 | ✅ 迁上游关闭 | provider 登录验证；上游 loop-graph-core 已交付（63d8632），本仓 #28 已关闭 |
-| #29 | ⬜ 新建 | 修复阶段缺源码上下文导致补丁幻觉（两轮不收敛） |
-| #30 | ⬜ 新建 | 项目定位与可行性（per-task DAG + 自主 loop agent） |
+| #29 | ✅ 关闭 | 修复阶段缺源码上下文导致补丁幻觉（两轮不收敛）；命中行居中证据已落地 |
+| #30 | 🟡 设计定稿 | 项目定位与可行性（per-task DAG + 自主 loop agent）；P1/P2 设计见 `30-task-spec-dag.md` |
 | #26 | ✅ 已实现 | 环境失败分类、补丁目标预检、escalation 分类；项目侧 `.bugfixignore` 实测 8s 复制 + 97 passed |
 
-另：loop-graph-core 已锚定 **v0.3.2**（`>=0.3.2,<0.4`），#3/#4 迁移完成（-890/+209 行，245 tests OK，已推送）。
+另：loop-graph-core 已锚定 **v0.3.4**（`>=0.3.4,<0.4`），#3/#4 迁移完成并已推送。
 
 ### 8.2 剩余 backlog（按优先级）
 
-1. #25 OpenCode 插件 UI 原型（#27 预研已完成：数据层 5 node 测试；原型 = `sidebar.content` 只读列表 + `session.panel` 详情 + 10s 节流轮询，任务 T1-T9）
-2. #29 补丁幻觉：源码上下文与路径事实约束
-3. #22 微信开发者工具真实验收（IDE 已登录；automator 首动作超时待查）
-4. #10 #11 #13 #19 #21 验收 demo 实跑（`acceptance/` 已固化）
-5. #30 定位与可行性（设计讨论）
-6. **【已完成】** 订阅模型接入：loop-graph-core **v0.3.4** 已锚定；`BUGFIX_LLM_PROVIDER=opencode` 走框架 `OpenCodeServerLLM`（登录认证 + 本地 server），`opencode-go/subq-savant-1.4-free` 真实调用成功，e2e 验收 demo 停在门禁且 `verify_ok=true`。付费模型仍受账户额度限制（402）。
+1. #30 P1/P2 实现：`TaskSpec` + per-task DAG + 共享黑板（设计已定稿：`30-task-spec-dag.md`）
+2. #22 微信开发者工具：automator 与 IDE 2.02 协议不兼容（已取证记录）；等更旧 IDE 或官方替代方案
+3. 本批验收改动的提交与 issue 关闭（#10 #11 #13 #19 #21）
 
-### 8.3 重排（iter-12 ~ iter-15）
+### 8.3 重排（iter-12 ~ iter-19）
 
 | 迭代 | 主题 | 票 | 出轮判据 |
 |------|------|----|----------|
-| iter-12 | 插件与上下文 | #27 预研 → #25 UI 原型；#29 上下文补强 | 插件原型显示会话内线程；fix 能拿到真实源码上下文 |
-| iter-13 | 微信开发者工具 | #22 | automator 会话可用或明确记录阻塞；小游戏 log 探针 |
-| iter-14 | 验收实跑与收口 | #10 #11 #13 #19 #21（`acceptance/`）+ #17 核对 | 对应 demo 实跑通过并关闭 |
-| iter-15 | 定位设计收口 | #30 | P1/P2 设计定稿（per-task DAG 与 TaskSpec） |
+| ~~iter-12~~ | ~~插件与上下文~~ | ~~#27 #25 #29~~ | ✅ 完成（2026-12-21）：插件实机验收、#29 落地、issue 关闭 |
+| iter-13 | 微信开发者工具 | #22 | 🟡 阻塞已记录：automator 协议超时；log 探针可用 |
+| ~~iter-14~~ | ~~验收实跑与收口~~ | ~~#10 #11 #13 #19 #21~~ | ✅ 完成（2026-12-21）：全部真实环境跑通（Playwright / Godot / hdc 真机 / Unity / e2e） |
+| ~~iter-15~~ | ~~定位设计收口~~ | ~~#30~~ | ✅ P1/P2 设计定稿（2026-12-21，`30-task-spec-dag.md`）；P3 等上游 loop-graph-core#9 |
 | ~~iter-16~~ | ~~上游门控：订阅模型接入~~ | ~~同步 loop-graph-core v0.3.4 → 登录认证调订阅模型~~ | ✅ 完成（2026-12-21）：v0.3.4 已锚定；`OpenCodeServerLLM` 接线；`opencode-go/subq-savant-1.4-free` 真实调用成功；e2e demo `awaiting_approval` + `verify_ok=true` |
+| iter-17 | 提交与关闭 | #10 #11 #13 #19 #21 | 分组提交本批改动并关闭对应 issue |
+| iter-18 | #30 P1/P2 实现 | #30 | `TaskSpec` 独立类 + 默认 DAG 显式化 + DAG 校验（回边需 max_attempts、阶段白名单）+ 共享黑板 |
+| iter-19 | 微信自动化复开 | #22 | automator 兼容方案落地，或正式降级为 log 探针 |
 
-依赖：iter-12 全本地；iter-13 需要 IDE 运行；iter-14 需要设备/浏览器/引擎；iter-15 依赖 #30 讨论结论。
+依赖：iter-17 全本地；iter-18 全本地；iter-19 需要 IDE 或小游戏运行环境。
 

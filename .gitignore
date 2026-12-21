@@ -6,3 +6,6 @@ __pycache__/
 .env
 .env.bak-*
 .vscode/
+node_modules/
+playwright-report/
+test-results/
