@@ -121,7 +121,7 @@ Track D 文档:      #17（末轮）
 | #30 | ✅ 完成 | 定位与可行性（per-task DAG + 自主 loop agent）；P1-P3 落地（`task.py`、`tool_agent.py`），P4 边界固化，设计见 `30-task-spec-dag.md` |
 | #26 | ✅ 已实现 | 环境失败分类、补丁目标预检、escalation 分类；项目侧 `.bugfixignore` 实测 8s 复制 + 97 passed |
 
-另：loop-graph-core 已锚定 **v0.3.4**（`>=0.3.4,<0.4`），#3/#4 迁移完成并已推送。
+另：loop-graph-core 已锚定 **v0.3.5**（`>=0.3.5,<0.4`，2026-12-21 升级），#3/#4 迁移完成并已推送。
 
 ### 8.2 剩余 backlog（按优先级）
 
