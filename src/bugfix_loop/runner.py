@@ -387,6 +387,12 @@ def load_project_config(repo: str | Path) -> dict:
         adapter = "shell"    # -> adapter
         ignore = ["Library", "Temp"]  # -> ignore
 
+        [dag]                # -> dag (per-task stage graph, #30)
+        entry = "intake"
+        [[dag.nodes]]
+        stage = "intake"
+        # ...
+
     Task fields always win over these defaults.  On Python 3.10 (no
     ``tomllib``) the config is skipped with a stderr warning instead of
     failing the run.
@@ -416,6 +422,11 @@ def load_project_config(repo: str | Path) -> dict:
             config[field] = test[key]
     if "ignore" in test:
         config["ignore"] = test["ignore"]
+    dag = data.get("dag")
+    if dag is not None:
+        if not isinstance(dag, dict):
+            raise ValueError(f"{path}: [dag] must be a table")
+        config["dag"] = dag
     return config
 
 
