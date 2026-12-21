@@ -1,8 +1,8 @@
 {
   "task_id": "godot-headless",
   "repo": ".",
-  "bug": "the arithmetic under test returns 2 instead of 3",
-  "logs": "expected 3, got 2",
+  "bug": "add(1, 2) returns 4 instead of 3 (off-by-one in calc.gd)",
+  "logs": "expected 3, got 4",
   "test_cmd": "godot --headless -s test.gd",
   "adapter": "godot-headless",
   "max_attempts": 1,

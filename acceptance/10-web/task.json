@@ -5,7 +5,7 @@
   "logs": "expected #count to be '1', received '2'",
   "test_cmd": "npx playwright test",
   "adapter": "playwright",
-  "artifact_globs": ["playwright-report/index.html", "test-results"],
+  "artifact_globs": ["playwright-report/index.html", "test-results/**/*"],
   "max_attempts": 2,
   "allow_write": false
 }

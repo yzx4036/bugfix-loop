@@ -1,6 +1,7 @@
 # 11-godot（#11 Godot headless adapter 验收）
 
-最小 Godot 工程 + headless 验收脚本：`test.gd` 断言 `1 + 1 == 3`（当前必然失败，即"红"）。
+最小 Godot 工程 + headless 验收脚本：`calc.gd` 的 `add()` 有 off-by-one 缺陷，
+`test.gd` 断言 `add(1, 2) == 3`（当前必然失败，即"红"）。
 
 ## 前置
 
