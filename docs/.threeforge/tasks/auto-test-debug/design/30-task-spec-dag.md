@@ -2,6 +2,7 @@
 
 > 状态：P1/P2 设计定稿（2026-12-21）。P3（节点内工具循环）等上游
 > loop-graph-core#9；P4（自主循环 + 人审门禁）随后。
+> 实现：P1/P2 已完成（2026-12-21，对抗回审 rev31 no-go → rev32 no-go → rev33 go）。
 > 定位原文与可行性判断见 GitHub issue #30。
 
 ## 1. 范围
@@ -113,7 +114,7 @@ state["shared_history"]: list[dict]      # [{seq, node, patch}]
 ## 6. 验收判据（来自 #30）
 
 - [ ] 同一 CLI 对两个不同项目可跑不同 DAG（记录在 state 里可查）
-- [ ] 任务模型是独立类，字段有类型与校验，但 task.json 仍兼容
+- [x] 任务模型是独立类，字段有类型与校验，但 task.json 仍兼容
 - [ ] locate 阶段能自主发起一次 debug probe 并把 dump 纳入证据（P3）
 
 ## 7. 测试计划
