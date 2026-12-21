@@ -31,9 +31,10 @@ from loop_graph_core import session as _session
 from loop_graph_core import store as _store
 from loop_graph_core.toolkit import apply as _patch_apply
 
-from .graph import build_graph
+from .graph import build_graph, router_targets
 from .llm import get_llm
 from .nodes import DEFAULT_MAX_ATTEMPTS
+from .task import DagSpec, TaskSpec, check_task_types as _check_task_types, validate_dag
 from .tools import patch_unavailable_reason, safe_repo_path
 
 THREADS_DIRNAME = ".bugfix-loop"
@@ -79,8 +80,7 @@ _RESULT_FIELDS = (
     "artifacts",
 )
 
-#: Task fields that must be strings when present.
-_STR_TASK_FIELDS = ("bug", "repo", "test_cmd", "build_cmd", "adapter")
+#: Task fields that must be strings when present (validated in task.py).
 
 #: Optional project-level config (task fields always win over it).
 PROJECT_CONFIG_FILENAME = ".bugfix-loop.toml"
@@ -376,38 +376,6 @@ def thread_lock(
 # task input / thread ids
 # --------------------------------------------------------------------------- #
 
-def _check_task_types(data: dict) -> None:
-    """Validate field types so a malformed task fails loudly, not mid-graph."""
-    for key in _STR_TASK_FIELDS:
-        if key in data and not isinstance(data[key], str):
-            raise ValueError(
-                f"task field {key!r} must be a string, got {type(data[key]).__name__}"
-            )
-    max_attempts = data.get("max_attempts")
-    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
-        raise ValueError(
-            f"task field 'max_attempts' must be an int >= 1, got {max_attempts!r}"
-        )
-    if not isinstance(data.get("allow_write"), bool):
-        raise ValueError(
-            f"task field 'allow_write' must be a bool, got {data.get('allow_write')!r}"
-        )
-    for key in ("test_timeout", "repeat"):
-        if key in data:
-            value = data[key]
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"task field {key!r} must be an int >= 1, got {value!r}")
-    for key in ("ignore", "artifact_globs"):
-        value = data.get(key)
-        if value is not None and (
-            not isinstance(value, list)
-            or not all(isinstance(item, str) for item in value)
-        ):
-            raise ValueError(
-                f"task field {key!r} must be a list of strings, got {value!r}"
-            )
-
-
 def load_project_config(repo: str | Path) -> dict:
     """Read ``<repo>/.bugfix-loop.toml`` into task-field-shaped defaults.
 
@@ -472,7 +440,6 @@ def load_task(path: str | Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError(f"task file must contain a JSON object: {path}")
     data.setdefault("repo", ".")
-    data.setdefault("max_attempts", DEFAULT_MAX_ATTEMPTS)
     data.setdefault("allow_write", False)
     _check_task_types(data)
     return data
@@ -564,6 +531,9 @@ def migrate_state(state: dict, thread_id: str = "?") -> dict:
         migrated = step(migrated)
         version += 1
     migrated["schema_version"] = STATE_SCHEMA_VERSION
+    # Older checkpoints have no blackboard: a node's first patch must still go
+    # through merge_shared (size limit, versioning), not a raw assignment.
+    migrated.setdefault("shared", {"version": 0, "values": {}, "history": []})
     return migrated
 
 
@@ -609,6 +579,12 @@ def _opencode_session_id() -> str:
     return (os.environ.get("OPENCODE_SESSION_ID") or "").strip()
 
 
+def _dag_from_state(state: dict):
+    """The DAG persisted in a thread's state (None = the default graph)."""
+    raw = state.get("dag")
+    return DagSpec.from_dict(raw) if raw else None
+
+
 def run_task(
     task_path: str | Path,
     home: str | Path = ".",
@@ -626,6 +602,18 @@ def run_task(
     task = load_task(task_path)
     task = _apply_project_config(task, load_project_config(task.get("repo") or "."))
     _check_task_types(task)
+    spec = TaskSpec.from_task_dict(task)
+    # The state keeps the resolved budget (load_task no longer injects it, so
+    # the explicit flag stays truthful -- rev32 M3).
+    task.setdefault("max_attempts", spec.max_attempts)
+    if spec.dag is not None:
+        # Fail before opening a thread: a bad DAG is a task error, not a run.
+        # A cyclic DAG needs an explicit retry budget (rev31 M3).
+        validate_dag(
+            spec.dag,
+            max_attempts=spec.max_attempts if spec.max_attempts_explicit else None,
+            router_targets=router_targets(),
+        )
     if max_attempts is not None:
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
             raise ValueError(f"max_attempts must be an int >= 1, got {max_attempts!r}")
@@ -655,9 +643,16 @@ def run_task(
         # Attribution is written from trusted sources only: a task.json field
         # must never impersonate an OpenCode session (review rev22, M1).
         state.pop("session_id", None)
+        # A task.json cannot pre-seed the blackboard either (rev31 M5): the
+        # initial board is always empty, so every write goes through the reducer.
+        state.pop("shared", None)
+        state["shared"] = {"version": 0, "values": {}, "history": []}
         recorded_session = _opencode_session_id() if session_id is None else session_id.strip()
         if recorded_session:
             state["session_id"] = recorded_session
+        if spec.dag is not None:
+            # Persist the actual DAG so inspect / resume use the same graph.
+            state["dag"] = spec.dag.to_dict()
         # The plugin compares this absolute path; task repo may stay "." (M5).
         state["project_dir"] = str(Path(task.get("repo") or ".").expanduser().resolve())
         # Checkpoint the thread before the graph runs so a crash mid-invoke
@@ -666,7 +661,7 @@ def run_task(
 
         config = {"recursion_limit": _recursion_limit(state)}
         try:
-            graph = build_graph(llm or get_llm())
+            graph = build_graph(llm or get_llm(), dag=spec.dag)
             result = graph.invoke(state, config=config)
             if auto_approve and result.get("status") == "awaiting_approval":
                 result = graph.invoke({**result, "mode": "finalize"}, config=config)
@@ -718,7 +713,7 @@ def resume(
 
         config = {"recursion_limit": _recursion_limit(state)}
         try:
-            graph = build_graph(llm or get_llm())
+            graph = build_graph(llm or get_llm(), dag=_dag_from_state(state))
             result = graph.invoke(state, config=config)
         except Exception as exc:
             _save_failure_snapshot(home, thread_id, state, exc)

@@ -10,6 +10,9 @@ Since the loop-graph-core migration the graph is declared once as a framework
 LangGraph when installed, the zero-dependency minigraph otherwise.  The
 framework owns the ``phase`` / ``events`` bookkeeping, so the entry control
 field is ``mode`` (fix / finalize / rework).
+
+Since #30 P1 the stage graph comes from :mod:`bugfix_loop.task`'s ``DagSpec``
+(``DEFAULT_DAG`` reproduces the historical graph exactly).
 """
 
 from __future__ import annotations
@@ -18,22 +21,7 @@ from loop_graph_core.graph import END, GraphSpec, compile_graph, extract_reducer
 
 from . import nodes, runtime
 from .state import BugFixState
-
-# Nodes that call the LLM go through ``_bind`` so the model is injected as
-# ``state["_llm"]``; nodes never receive it from the persisted state.
-_LLM_NODES = (
-    "entry",
-    "intake",
-    "classify",
-    "locate",
-    "repro",
-    "fix",
-    "verify",
-    "review",
-    "gate",
-    "finalize",
-    "escalate",
-)
+from .task import DEFAULT_DAG, DagSpec, validate_dag
 
 #: Step budget when the caller does not pass ``recursion_limit`` in config.
 _MAX_STEPS = 512
@@ -48,6 +36,29 @@ def _bind(fn, llm):
 
 def _route_intake(state: BugFixState) -> str:
     return "end" if state.get("status") == "failed" else "classify"
+
+
+#: Stages with a conditional router: stage -> (router, target mapping).
+#: The mapping covers every possible router result (END included).
+STAGE_ROUTERS = {
+    "intake": (_route_intake, {"end": END, "classify": "classify"}),
+    "verify": (
+        nodes.route_verify,
+        {"review": "review", "retry": "locate", "escalate": "escalate"},
+    ),
+    "review": (
+        nodes.route_review,
+        {"gate": "gate", "retry": "locate", "escalate": "escalate"},
+    ),
+}
+
+
+def router_targets() -> dict[str, tuple[str, ...]]:
+    """Non-END targets of every router (used by DAG validation)."""
+    return {
+        stage: tuple(target for target in mapping.values() if target not in ("__end__", END))
+        for stage, (_, mapping) in STAGE_ROUTERS.items()
+    }
 
 
 def _mapped(router, mapping: dict[str, str]):
@@ -68,32 +79,46 @@ def _mapped(router, mapping: dict[str, str]):
     return route
 
 
-def build_graph(llm):
+def _entry_router(dag: DagSpec):
+    """``mode`` -> entry stage (finalize / rework fall back when absent)."""
+
+    def route(state):
+        mode = state.get("mode") or "fix"
+        if mode == "finalize":
+            if not dag.node("finalize"):
+                raise ValueError("mode='finalize' needs a 'finalize' stage in the dag")
+            return "finalize"
+        if mode == "rework":
+            if not dag.node("locate"):
+                raise ValueError("mode='rework' needs a 'locate' stage in the dag")
+            return "locate"
+        return dag.entry
+
+    return route
+
+
+def build_graph(llm, dag: DagSpec | None = None):
     """Assemble and compile the bug-fix loop for a given LLM instance."""
+    dag = dag or DEFAULT_DAG
+    validate_dag(dag, max_attempts=1, router_targets=router_targets())
+    graph_nodes = {"entry": _bind(nodes.entry, llm)}
+    edges: dict[str, str] = {}
+    conditional_edges = {"entry": _entry_router(dag)}
+    for node in dag.nodes:
+        graph_nodes[node.stage] = _bind(getattr(nodes, node.stage), llm)
+        router = STAGE_ROUTERS.get(node.stage)
+        if router is not None:
+            router_fn, mapping = router
+            conditional_edges[node.stage] = _mapped(router_fn, mapping)
+        elif node.next:
+            edges[node.stage] = node.next[0]
+        else:
+            edges[node.stage] = END
     spec = GraphSpec(
         entry="entry",
-        nodes={name: _bind(getattr(nodes, name), llm) for name in _LLM_NODES},
-        edges={
-            "classify": "locate",
-            "locate": "repro",
-            "repro": "fix",
-            "fix": "verify",
-            "gate": END,
-            "finalize": END,
-            "escalate": END,
-        },
-        conditional_edges={
-            "entry": _mapped(
-                nodes.route_entry, {"fix": "intake", "finalize": "finalize", "rework": "locate"}
-            ),
-            "intake": _mapped(_route_intake, {"end": END, "classify": "classify"}),
-            "verify": _mapped(
-                nodes.route_verify, {"review": "review", "retry": "locate", "escalate": "escalate"}
-            ),
-            "review": _mapped(
-                nodes.route_review, {"gate": "gate", "retry": "locate", "escalate": "escalate"}
-            ),
-        },
+        nodes=graph_nodes,
+        edges=edges,
+        conditional_edges=conditional_edges,
     )
     return compile_graph(
         spec,
