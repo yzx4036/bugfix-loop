@@ -21,7 +21,13 @@ project root > defaults.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
 
 from loop_graph_core.llm import (
     ANTHROPIC_BASE_URL,
@@ -129,6 +135,72 @@ def llm_timeout() -> float:
     return _framework_llm_timeout(ENV_PREFIX)
 
 
+# --------------------------------------------------------------------------- #
+# OpenCode server (subscription) plumbing
+# --------------------------------------------------------------------------- #
+
+def _service_registration() -> dict:
+    """``{hostname, password}`` from OpenCode's service registration file."""
+    candidates: list[Path] = []
+    config_dir = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
+    if config_dir:
+        candidates.append(Path(config_dir) / "service.json")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    candidates.append(Path(xdg) / "opencode" / "service.json")
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return {}
+            return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _service_url() -> str:
+    """Server URL printed by ``opencode service status`` (empty on failure)."""
+    executable = shutil.which("opencode") or "opencode"
+    try:
+        proc = subprocess.run(
+            [executable, "service", "status"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    match = re.search(r"https?://\S+", proc.stdout or "")
+    return match.group(0).strip() if match else ""
+
+
+def _service_auth(registration: dict | None = None) -> str:
+    """Authorization header for the local server (``Basic opencode:<pw>``)."""
+    explicit = (os.environ.get("LOOP_OPENCODE_AUTH") or "").strip()
+    if explicit:
+        return explicit
+    data = _service_registration() if registration is None else registration
+    password = str(data.get("password") or "")
+    if not password:
+        return ""
+    token = base64.b64encode(f"opencode:{password}".encode("utf-8")).decode("ascii")
+    return f"Basic {token}"
+
+
+def _opencode_model() -> str:
+    """``provider/model`` from the bugfix env or OpenCode's own config."""
+    override = (os.environ.get(f"{ENV_PREFIX}_MODEL") or "").strip()
+    if override:
+        return override
+    try:
+        from .opencode_config import find_config, load_json_file
+
+        return str(load_json_file(find_config()).get("model") or "")
+    except ValueError:
+        return ""
+
+
 def get_llm() -> LLM:
     """Build the LLM from the environment (see module docstring).
 
@@ -144,18 +216,17 @@ def get_llm() -> LLM:
     if provider == "mock":
         return MockLLM()
     if provider == "opencode":
-        # Reuse the model OpenCode itself is configured with.  The mapping is
-        # passed explicitly so the key never lands in os.environ.
-        from .opencode_config import opencode_llm_env, opencode_request_headers
+        # Subscription model through the local OpenCode server: the login
+        # check and the generate endpoint live in the framework.
+        from loop_graph_core.subscription import OpenCodeServerLLM
 
-        values = opencode_llm_env()
-        base_url = values[f"{ENV_PREFIX}_BASE_URL"]
-        return OpenAICompatLLM(
-            base_url=base_url,
-            api_key=values[f"{ENV_PREFIX}_API_KEY"],
-            model=values[f"{ENV_PREFIX}_MODEL"],
-            timeout=llm_timeout(),
-            extra_headers=opencode_request_headers(base_url),
+        registration = _service_registration()
+        base_url = (os.environ.get("LOOP_OPENCODE_SERVER_URL") or "").strip() or _service_url()
+        auth = _service_auth(registration)
+        return OpenCodeServerLLM(
+            base_url=base_url or None,
+            model=_opencode_model() or None,
+            headers={"Authorization": auth} if auth else {},
         )
     return chat_from_env(prefix=ENV_PREFIX)
 
