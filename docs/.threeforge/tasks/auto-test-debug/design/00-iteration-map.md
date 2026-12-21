@@ -116,23 +116,31 @@ Track D 文档:      #17（末轮）
 | #24 | ✅ 完成 | `BUGFIX_LLM_PROVIDER=opencode`（含 opencode-go 网关 header），真实订阅冒烟通过 |
 | #25 | 🟡 数据层 | `opencode-plugin/`：KV store + collector，5 个 node 测试；TUI 渲染待 #27 |
 | #27 | ⬜ 新建 | TUI 侧边栏插件预研与设计 |
-| #28 | ⬜ 新建 | 切换模型到 opencode-go 不成功：读不到 API key |
+| #28 | ✅ 迁上游关闭 | provider 登录验证；上游 loop-graph-core 已交付（63d8632），本仓 #28 已关闭 |
+| #29 | ⬜ 新建 | 修复阶段缺源码上下文导致补丁幻觉（两轮不收敛） |
+| #30 | ⬜ 新建 | 项目定位与可行性（per-task DAG + 自主 loop agent） |
 | #26 | ✅ 已实现 | 环境失败分类、补丁目标预检、escalation 分类；项目侧 `.bugfixignore` 实测 8s 复制 + 97 passed |
+
+另：loop-graph-core 已锚定 **v0.3.2**（`>=0.3.2,<0.4`），#3/#4 迁移完成（-890/+209 行，245 tests OK，已推送）。
 
 ### 8.2 剩余 backlog（按优先级）
 
-1. #25/#27 OpenCode 插件模块与 TUI 预研
-2. #28 切换模型到 opencode-go 订阅读不到 API key
-3. #22 微信开发者工具真实验收
+1. #25/#27 OpenCode 插件模块与 TUI 预研（数据层已完成：`opencode-plugin/`，5 node 测试）
+2. #29 补丁幻觉：源码上下文与路径事实约束
+3. #22 微信开发者工具真实验收（IDE 已登录；automator 首动作超时待查）
 4. #10 #11 #13 #19 #21 验收 demo 实跑（`acceptance/` 已固化）
+5. #30 定位与可行性（设计讨论）
+6. **【已完成】** 订阅模型接入：loop-graph-core **v0.3.4** 已锚定；`BUGFIX_LLM_PROVIDER=opencode` 走框架 `OpenCodeServerLLM`（登录认证 + 本地 server），`opencode-go/subq-savant-1.4-free` 真实调用成功，e2e 验收 demo 停在门禁且 `verify_ok=true`。付费模型仍受账户额度限制（402）。
 
-### 8.3 重排（iter-12 ~ iter-14）
+### 8.3 重排（iter-12 ~ iter-15）
 
 | 迭代 | 主题 | 票 | 出轮判据 |
 |------|------|----|----------|
-| iter-12 | 插件与模型配置 | #27 预研 → #25 UI 原型；#28 修复 | 插件原型显示会话内线程；#28 可通过 opencode provider 取到 key |
-| iter-13 | 微信开发者工具 | #22 真实验收 | #22 验收要点 |
+| iter-12 | 插件与上下文 | #27 预研 → #25 UI 原型；#29 上下文补强 | 插件原型显示会话内线程；fix 能拿到真实源码上下文 |
+| iter-13 | 微信开发者工具 | #22 | automator 会话可用或明确记录阻塞；小游戏 log 探针 |
 | iter-14 | 验收实跑与收口 | #10 #11 #13 #19 #21（`acceptance/`）+ #17 核对 | 对应 demo 实跑通过并关闭 |
+| iter-15 | 定位设计收口 | #30 | P1/P2 设计定稿（per-task DAG 与 TaskSpec） |
+| ~~iter-16~~ | ~~上游门控：订阅模型接入~~ | ~~同步 loop-graph-core v0.3.4 → 登录认证调订阅模型~~ | ✅ 完成（2026-12-21）：v0.3.4 已锚定；`OpenCodeServerLLM` 接线；`opencode-go/subq-savant-1.4-free` 真实调用成功；e2e demo `awaiting_approval` + `verify_ok=true` |
 
-依赖：iter-12 全本地可做；iter-13 需要 IDE 运行与登录；iter-14 需要设备 / 浏览器 / 引擎环境。
+依赖：iter-12 全本地；iter-13 需要 IDE 运行；iter-14 需要设备/浏览器/引擎；iter-15 依赖 #30 讨论结论。
 
