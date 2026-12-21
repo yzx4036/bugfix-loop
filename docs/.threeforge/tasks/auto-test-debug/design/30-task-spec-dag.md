@@ -2,7 +2,10 @@
 
 > 状态：P1/P2 设计定稿（2026-12-21）。P3（节点内工具循环）等上游
 > loop-graph-core#9；P4（自主循环 + 人审门禁）随后。
-> 实现：P1/P2 已完成（2026-12-21，对抗回审 rev31 no-go → rev32 no-go → rev33 go）。
+> 实现：P1/P2 已完成（2026-12-21，对抗回审 rev31 no-go → rev32 no-go → rev33 go）；
+> P3 已完成（rev36 adjust → rev37 adjust → rev38 go，`tool_agent.py`）。
+> P4 的边界已在实现中固化：工具循环只能选择已注册的只读工具，
+> verify 红绿与 apply 写盘门禁不受 DAG 或工具循环影响。
 > 定位原文与可行性判断见 GitHub issue #30。
 
 ## 1. 范围

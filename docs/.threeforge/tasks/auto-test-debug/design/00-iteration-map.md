@@ -118,7 +118,7 @@ Track D 文档:      #17（末轮）
 | #27 | ✅ 预研完成 | TUI 插件 SDK 实证 + 设计定稿（`opencode-plugin/docs/design.md`）：`sidebar.content`，轮询默认 10s 可配置 |
 | #28 | ✅ 迁上游关闭 | provider 登录验证；上游 loop-graph-core 已交付（63d8632），本仓 #28 已关闭 |
 | #29 | ✅ 关闭 | 修复阶段缺源码上下文导致补丁幻觉（两轮不收敛）；命中行居中证据已落地 |
-| #30 | 🟡 设计定稿 | 项目定位与可行性（per-task DAG + 自主 loop agent）；P1/P2 设计见 `30-task-spec-dag.md` |
+| #30 | ✅ 完成 | 定位与可行性（per-task DAG + 自主 loop agent）；P1-P3 落地（`task.py`、`tool_agent.py`），P4 边界固化，设计见 `30-task-spec-dag.md` |
 | #26 | ✅ 已实现 | 环境失败分类、补丁目标预检、escalation 分类；项目侧 `.bugfixignore` 实测 8s 复制 + 97 passed |
 
 另：loop-graph-core 已锚定 **v0.3.4**（`>=0.3.4,<0.4`），#3/#4 迁移完成并已推送。
