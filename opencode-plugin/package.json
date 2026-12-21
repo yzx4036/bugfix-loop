@@ -1,0 +1,21 @@
+{
+  "name": "bugfix-status-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode plugin: per-session bugfix-loop status (see GitHub issue #25)",
+  "main": "./src/server.js",
+  "exports": {
+    ".": "./src/server.js",
+    "./tui": "./src/index.tsx",
+    "./server": "./src/server.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.0.0 <3",
+    "@opentui/solid": ">=0.5.0 <0.10",
+    "solid-js": ">=1.9.12 <2"
+  }
+}
