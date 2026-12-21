@@ -761,6 +761,40 @@ class BugFixLoopTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_task(self.write_task(**{field: bad}))
 
+    def test_project_config_can_override_the_dag(self):
+        from bugfix_loop.runner import load_project_config
+
+        if sys.version_info < (3, 11):
+            self.skipTest("TOML config needs Python 3.11+")
+
+        (self.repo / ".bugfix-loop.toml").write_text(
+            "[dag]\n"
+            'entry = "intake"\n'
+            "version = 1\n"
+            "\n"
+            "[[dag.nodes]]\n"
+            'stage = "intake"\n'
+            "\n"
+            "[[dag.nodes]]\n"
+            'stage = "finalize"\n',
+            encoding="utf-8",
+        )
+        config = load_project_config(self.repo)
+        self.assertEqual(config["dag"]["entry"], "intake")
+        self.assertEqual(
+            [node["stage"] for node in config["dag"]["nodes"]],
+            ["intake", "finalize"],
+        )
+        # an explicit task dag still wins over the project config
+        task = runner_mod._apply_project_config(
+            {"dag": {"entry": "x", "nodes": [{"stage": "finalize"}]}}, config
+        )
+        self.assertEqual(task["dag"]["entry"], "x")
+        # a malformed [dag] is rejected, not silently ignored
+        (self.repo / ".bugfix-loop.toml").write_text("dag = []\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_project_config(self.repo)
+
     @requires_patch
     def test_approve_finalizes(self):
         first = run_task(self.write_task(), home=self.home, llm=self.llm)
