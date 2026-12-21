@@ -22,6 +22,7 @@ from loop_graph_core.graph import END, GraphSpec, compile_graph, extract_reducer
 from . import nodes, runtime
 from .state import BugFixState
 from .task import DEFAULT_DAG, DagSpec, validate_dag
+from .tool_agent import investigate_node
 
 #: Step budget when the caller does not pass ``recursion_limit`` in config.
 _MAX_STEPS = 512
@@ -51,6 +52,10 @@ STAGE_ROUTERS = {
         {"gate": "gate", "retry": "locate", "escalate": "escalate"},
     ),
 }
+
+
+#: Stages implemented outside ``nodes`` (the tool loop, #30 P3).
+STAGE_IMPLS = {"investigate": investigate_node}
 
 
 def router_targets() -> dict[str, tuple[str, ...]]:
@@ -105,7 +110,8 @@ def build_graph(llm, dag: DagSpec | None = None):
     edges: dict[str, str] = {}
     conditional_edges = {"entry": _entry_router(dag)}
     for node in dag.nodes:
-        graph_nodes[node.stage] = _bind(getattr(nodes, node.stage), llm)
+        impl = STAGE_IMPLS.get(node.stage) or getattr(nodes, node.stage)
+        graph_nodes[node.stage] = _bind(impl, llm)
         router = STAGE_ROUTERS.get(node.stage)
         if router is not None:
             router_fn, mapping = router

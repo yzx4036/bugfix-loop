@@ -29,6 +29,7 @@ STAGES = frozenset(
         "gate",
         "finalize",
         "escalate",
+        "investigate",
     }
 )
 

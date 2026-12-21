@@ -148,4 +148,10 @@ class BugFixState(TypedDict, total=False):
     artifact_manifest: Annotated[list[dict], operator.add]  # archived artifacts (path/kind/size/source)
     log: Annotated[list[str], operator.add]
     shared: Annotated[dict, merge_shared]  # 共享黑板 {version, values, history}（#30 P2）
+    # --- investigate: LLM-driven tool loop (#30 P3) ---
+    investigate_max_steps: int      # tool decisions per investigate stage
+    investigate_max_seconds: float  # wall-clock budget of the tool loop
+    investigate_summary: str        # the loop's final answer
+    tool_history: Annotated[list[dict], operator.add]  # append-only observations
+    messages: list[dict]            # initial conversation for the tool loop (read-only)
     events: list[str]              # 节点执行轨迹（框架引擎维护，环形截断）
