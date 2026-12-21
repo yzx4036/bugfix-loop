@@ -16,6 +16,7 @@ re-exported here under their historical names (``process`` / ``repo`` /
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import shutil
 import subprocess
@@ -39,6 +40,25 @@ DEFAULT_TIMEOUT = _process.DEFAULT_TIMEOUT
 MAX_READ_BYTES = _repo.MAX_READ_BYTES
 MAX_GREP_BYTES = _repo.MAX_GREP_BYTES
 SKIP_DIRS = _repo.SKIP_DIRS
+
+#: Directories grep_repo never descends into: VCS/deps (SKIP_DIRS) plus this
+#: project's own state, virtualenv and build output. Thread artifacts contain
+#: old patches; searching them feeds hallucinations into the next round.
+_GREP_SKIP_DIRS = frozenset(
+    os.path.normcase(name)
+    for name in {
+        *SKIP_DIRS,
+        ".git",
+        ".bugfix-loop",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        "dist",
+        "build",
+        ".cache",
+    }
+)
 
 #: Upstream helpers re-exported under the names this project has always used.
 read_text = _repo.read_text
@@ -221,7 +241,8 @@ def archive_artifact(
 def grep_repo(root: str, pattern: str, limit: int = 40) -> list[dict]:
     """Case-insensitive regex search across text files under ``root``.
 
-    ``SKIP_DIRS`` and the project's ``.bugfixignore`` globs are both honoured.
+    ``SKIP_DIRS``（加上本项目的 state / 虚拟环境 / 构建产物目录）与项目的
+    ``.bugfixignore`` globs 都会被遵守。
     Kept local: the upstream grep only accepts directory names to skip, while
     ``.bugfixignore`` patterns are repo-relative globs that must apply during
     the walk to keep the exact order/limit contract.
@@ -241,8 +262,9 @@ def grep_repo(root: str, pattern: str, limit: int = 40) -> list[dict]:
             continue
         # Only skip directories that are actually *below* root: SKIP_DIRS
         # must not match ancestors of the repo itself.
-        parts = path.relative_to(base).parts
-        if any(part in SKIP_DIRS for part in parts):
+        # Only directory components: a file literally named "build" is fine.
+        parts = path.relative_to(base).parts[:-1]
+        if any(os.path.normcase(part) in _GREP_SKIP_DIRS for part in parts):
             continue
         if ignores and _matches_ignore(path.relative_to(base).as_posix(), ignores):
             continue

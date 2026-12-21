@@ -561,6 +561,41 @@ class BugFixLoopTests(unittest.TestCase):
         after = {Path(hit["file"]).as_posix() for hit in tools_mod.grep_repo(self.repo, "NEEDLE")}
         self.assertEqual(after, {"src/compute.py"})
 
+    def test_grep_repo_skips_thread_state(self):
+        thread = self.repo / ".bugfix-loop" / "threads" / "x"
+        thread.mkdir(parents=True)
+        (thread / "patch-1.diff").write_text("NEEDLE = 1\n", encoding="utf-8")
+        (self.repo / "src" / "compute.py").write_text("NEEDLE = 2\n", encoding="utf-8")
+        files = {
+            Path(hit["file"]).as_posix()
+            for hit in tools_mod.grep_repo(self.repo, "NEEDLE")
+        }
+        self.assertEqual(files, {"src/compute.py"})
+
+    def test_grep_repo_skips_thread_state_case_insensitively(self):
+        thread = self.repo / ".BugFix-Loop" / "threads" / "x"
+        thread.mkdir(parents=True)
+        (thread / "patch-1.diff").write_text("NEEDLE = 1\n", encoding="utf-8")
+        (self.repo / "src" / "compute.py").write_text("NEEDLE = 2\n", encoding="utf-8")
+        files = {
+            Path(hit["file"]).as_posix()
+            for hit in tools_mod.grep_repo(self.repo, "NEEDLE")
+        }
+        if os.name == "nt":
+            # Windows paths are case-insensitive: the directory is still state.
+            self.assertEqual(files, {"src/compute.py"})
+        else:
+            # POSIX stays case-sensitive: .BugFix-Loop is a different directory.
+            self.assertIn(".BugFix-Loop/threads/x/patch-1.diff", files)
+
+    def test_grep_repo_keeps_files_named_like_skipped_dirs(self):
+        (self.repo / "src" / "build").write_text("NEEDLE = 3\n", encoding="utf-8")
+        files = {
+            Path(hit["file"]).as_posix()
+            for hit in tools_mod.grep_repo(self.repo, "NEEDLE")
+        }
+        self.assertIn("src/build", files)
+
     def test_bugfixignore_matches_directory_globs(self):
         (self.repo / "logs").mkdir()
         (self.repo / "logs" / "a.log").write_text("x", encoding="utf-8")
@@ -731,6 +766,46 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertIn("never invent paths", captured["system"])
         self.assertIn("Source evidence (real files):", captured["user"])
         self.assertIn("def score", captured["user"])
+
+    def test_locate_evidence_skips_non_source_hits(self):
+        from bugfix_loop import nodes
+
+        thread = self.repo / ".bugfix-loop" / "threads" / "x"
+        thread.mkdir(parents=True)
+        (thread / "patch-1.diff").write_text(
+            "-def score(records):\n+def score_fixed(records):\n", encoding="utf-8"
+        )
+        (self.repo / "notes.md").write_text("IndexError in score()\n", encoding="utf-8")
+        located = nodes.locate(
+            {
+                "repo": str(self.repo),
+                "bug": "IndexError in score()",
+                "logs": "",
+                "_llm": self.llm,
+            }
+        )
+        files = [item["file"] for item in located["locate_evidence"]]
+        self.assertIn("src/compute.py", files)
+        self.assertNotIn("notes.md", files)
+        self.assertFalse(any(name.startswith(".bugfix-loop") for name in files))
+
+        captured = {}
+
+        class RecordingLLM:
+            def complete(self, system, user, *, json_mode=False):
+                captured["user"] = user
+                return '{"hypothesis": "h", "suspects": [], "evidence": []}'
+
+        nodes.locate(
+            {
+                "repo": str(self.repo),
+                "bug": "IndexError in score()",
+                "logs": "",
+                "_llm": RecordingLLM(),
+            }
+        )
+        # the hit lines follow the same source-only rule as the snippets
+        self.assertNotIn("notes.md", captured["user"])
 
     def test_locate_snippet_is_centred_on_the_hit(self):
         from bugfix_loop import nodes

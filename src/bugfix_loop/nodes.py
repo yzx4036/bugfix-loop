@@ -38,6 +38,30 @@ MAX_EVIDENCE_FILES = 5
 MAX_EVIDENCE_CHARS = 12_000
 SNIPPET_CHARS = 4_000
 
+#: Suffixes that count as source evidence. Historical patches, task JSON and
+#: reports must not become "context": they carry earlier inventions forward.
+SOURCE_SUFFIXES = frozenset(
+    {
+        ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+        ".gd", ".cs", ".go", ".rs", ".java", ".kt", ".kts",
+        ".c", ".h", ".cc", ".cpp", ".hpp", ".lua", ".sh", ".ps1",
+        ".rb", ".php", ".swift", ".m", ".mm", ".vue", ".svelte", ".dart",
+    }
+)
+
+#: Path components that never provide source evidence.
+NON_SOURCE_PARTS = frozenset(
+    {".bugfix-loop", ".git", "node_modules", "__pycache__", ".venv"}
+)
+
+
+def _is_source_path(rel: str) -> bool:
+    """True for code files outside state / VCS / dependency directories."""
+    path = Path(rel)
+    if any(part.lower() in NON_SOURCE_PARTS for part in path.parts[:-1]):
+        return False
+    return path.suffix.lower() in SOURCE_SUFFIXES
+
 
 # --------------------------------------------------------------------------- #
 # helpers
@@ -172,11 +196,20 @@ def locate(state: BugFixState) -> dict:
         hits.extend(grep_repo(repo, kw, limit=10))
         if len(hits) >= 30:
             break
-    evidence_lines = [f"{h['file']}:{h['line']}: {h['text']}" for h in hits[:30]]
+    evidence_lines = [
+        f"{h['file']}:{h['line']}: {h['text']}"
+        for h in hits
+        if _is_source_path(h["file"])
+    ][:30] or [f"{h['file']}:{h['line']}: {h['text']}" for h in hits[:30]]
     # Evidence is kept in state (not only in this prompt) so the fix node can
     # read real source instead of inventing paths and hunk context (#29).
     evidence: list[dict] = []
-    for raw_rel in dict.fromkeys(h["file"] for h in hits):
+    files = list(dict.fromkeys(h["file"] for h in hits))
+    # Source files first: a thread's old patch or task JSON is not context, it
+    # is the previous round's guess (rev25 root cause). Fall back to any file
+    # only when the repo has no source hit at all.
+    source_files = [rel for rel in files if _is_source_path(rel)]
+    for raw_rel in source_files or files:
         if len(evidence) >= MAX_EVIDENCE_FILES:
             break
         rel = Path(raw_rel).as_posix()  # one separator style for the LLM
