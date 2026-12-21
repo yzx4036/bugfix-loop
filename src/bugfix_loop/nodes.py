@@ -133,6 +133,36 @@ def classify(state: BugFixState) -> dict:
     }
 
 
+def _window_around(text: str, line: int, limit: int) -> str:
+    """Slice ``text`` around ``line`` (1-based), keeping at most ``limit`` chars.
+
+    Short files are returned whole; for long ones the window grows line by
+    line around the target so the hit line (and its context) is preserved
+    instead of the file head.
+    """
+    if len(text) <= limit:
+        return text
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return ""
+    index = min(max(line - 1, 0), len(lines) - 1)
+    begin = end = index
+    size = len(lines[index])
+    while True:
+        grown = False
+        if end + 1 < len(lines) and size + len(lines[end + 1]) <= limit:
+            end += 1
+            size += len(lines[end])
+            grown = True
+        if begin > 0 and size + len(lines[begin - 1]) <= limit:
+            begin -= 1
+            size += len(lines[begin])
+            grown = True
+        if not grown:
+            break
+    return "".join(lines[begin : end + 1])[:limit]
+
+
 def locate(state: BugFixState) -> dict:
     llm: LLM = state["_llm"]  # type: ignore[typeddict-item]
     repo = state.get("repo", ".")
@@ -154,13 +184,16 @@ def locate(state: BugFixState) -> dict:
             path = safe_repo_path(repo, rel)
         except ValueError:
             continue
+        hits_for_file = [h["line"] for h in hits if Path(h["file"]).as_posix() == rel]
         evidence.append(
             {
                 "file": rel,
-                "lines": [
-                    h["line"] for h in hits if Path(h["file"]).as_posix() == rel
-                ][:5],
-                "snippet": read_text(path, SNIPPET_CHARS)[:SNIPPET_CHARS],
+                "lines": hits_for_file[:5],
+                "snippet": _window_around(
+                    read_text(path, 256_000),
+                    hits_for_file[0] if hits_for_file else 1,
+                    SNIPPET_CHARS,
+                ),
             }
         )
     blocks: list[str] = []

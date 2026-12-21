@@ -658,6 +658,27 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertIn("Source evidence (real files):", captured["user"])
         self.assertIn("def score", captured["user"])
 
+    def test_locate_snippet_is_centred_on_the_hit(self):
+        from bugfix_loop import nodes
+
+        filler = "".join(f"filler_{i} = {i}\n" for i in range(400))
+        (self.repo / "src" / "big.py").write_text(
+            filler + "\ndef target_marker():\n    return 1\n", encoding="utf-8"
+        )
+        located = nodes.locate(
+            {
+                "repo": str(self.repo),
+                "bug": "target_marker crashes",
+                "logs": "",
+                "_llm": self.llm,
+            }
+        )
+        evidence = {item["file"]: item for item in located["locate_evidence"]}
+        snippet = evidence["src/big.py"]["snippet"]
+        self.assertIn("def target_marker", snippet)
+        self.assertNotIn("filler_0 = 0", snippet)  # not the file head
+        self.assertLessEqual(len(snippet), nodes.SNIPPET_CHARS)
+
     def test_task_numeric_fields_are_validated(self):
         from bugfix_loop.runner import load_task
 
