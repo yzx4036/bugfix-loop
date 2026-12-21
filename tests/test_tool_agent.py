@@ -247,6 +247,42 @@ class InvestigateNodeTests(unittest.TestCase):
         graph = build_graph(ScriptedLLM([json.dumps({"tool": None, "content": "x"})]), dag=dag)
         self.assertTrue(callable(graph.invoke))
 
+    def test_graph_runs_an_investigate_stage(self):
+        # A real invoke, not just compilation (rev36 O3): investigate is the
+        # entry, the tool loop writes its history and the gate still decides.
+        from bugfix_loop.graph import build_graph
+        from bugfix_loop.task import DagNode, DagSpec
+
+        dag = DagSpec(
+            entry="investigate",
+            nodes=(
+                DagNode("investigate", next=("gate",)),
+                DagNode("gate"),
+                DagNode("finalize"),
+            ),
+        )
+        llm = ScriptedLLM(
+            [
+                json.dumps({"tool": "grep", "arguments": {"pattern": "def score"}}),
+                json.dumps({"tool": None, "content": "enough"}),
+            ]
+        )
+        graph = build_graph(llm, dag=dag)
+        result = graph.invoke(
+            {
+                "repo": str(self.root),
+                "artifacts_dir": str(self.root / "thread"),
+                "bug": "b",
+                "logs": "",
+                "mode": "fix",
+                "attempts": 0,
+            }
+        )
+        self.assertEqual(result["status"], "awaiting_approval")
+        self.assertEqual(len(result["tool_history"]), 1)
+        self.assertEqual(result["tool_history"][0]["tool"], "grep")
+        self.assertEqual(result["investigate_summary"], "enough")
+
 
 if __name__ == "__main__":
     unittest.main()
