@@ -398,6 +398,41 @@ class BugFixLoopTests(unittest.TestCase):
         self.assertTrue(project_dir.is_absolute())
         self.assertEqual(project_dir, self.repo.resolve())
 
+    @requires_patch
+    def test_run_seeds_an_empty_shared_board(self):
+        task = json.loads(Path(self.write_task()).read_text(encoding="utf-8"))
+        task["shared"] = {"version": 9, "values": {"fake": 1}, "history": []}
+        path = self.root / "shared-task.json"
+        path.write_text(json.dumps(task), encoding="utf-8")
+        result = run_task(str(path), home=self.home, llm=self.llm)
+        self.assertEqual(
+            self.thread_state(result["thread_id"])["shared"],
+            {"version": 0, "values": {}, "history": []},
+        )
+
+    def test_cyclic_dag_without_explicit_max_attempts_is_rejected(self):
+        task = json.loads(Path(self.write_task()).read_text(encoding="utf-8"))
+        task.pop("max_attempts", None)
+        task["dag"] = {
+            "entry": "locate",
+            "nodes": [
+                {"stage": "locate", "next": ["verify"]},
+                {"stage": "verify"},
+                {"stage": "review"},
+                {"stage": "gate"},
+                {"stage": "finalize"},
+                {"stage": "escalate"},
+            ],
+        }
+        path = self.root / "cyclic-task.json"
+        path.write_text(json.dumps(task), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            run_task(str(path), home=self.home, llm=self.llm)
+        self.assertIn("cycle", str(ctx.exception))
+        # rejected before a thread is opened
+        threads = self.home / ".bugfix-loop" / "threads"
+        self.assertEqual(list(threads.glob("*")) if threads.exists() else [], [])
+
     # -- iteration 05: state schema versioning -------------------------
 
     def _write_raw_state(self, thread_id, state):
