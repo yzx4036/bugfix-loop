@@ -157,6 +157,48 @@ def classify(state: BugFixState) -> dict:
     }
 
 
+#: Suffixes of executable/verification scripts protected from self-modification.
+_TEST_SCRIPT_SUFFIXES = frozenset(
+    {".sh", ".bat", ".cmd", ".ps1", ".py", ".js", ".ts", ".mjs", ".cjs", ".gd", ".cs"}
+)
+
+
+def _test_command_targets(test_cmd: str, repo: str) -> set[str]:
+    """Repo-relative files referenced by ``test_cmd`` (#31, item 2).
+
+    A patch must never modify the command that verifies it: such a "fix"
+    can turn any suite green without fixing the product.
+    """
+    import shlex
+
+    try:
+        # posix=False preserves Windows backslashes instead of treating them
+        # as shell escapes (rev42 M1).
+        tokens = shlex.split(test_cmd or "", posix=False)
+    except ValueError:
+        tokens = (test_cmd or "").split()
+    targets: set[str] = set()
+    for token in tokens:
+        cleaned = token.strip("\"'")
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        normalized = cleaned.replace("\\", "/")
+        if "/" not in normalized and not Path(normalized).suffix:
+            continue
+        if Path(normalized).suffix.lower() not in _TEST_SCRIPT_SUFFIXES:
+            continue
+        try:
+            resolved = safe_repo_path(repo, normalized)
+        except ValueError:
+            continue
+        try:
+            rel = resolved.relative_to(Path(repo).expanduser().resolve()).as_posix()
+        except ValueError:
+            continue
+        targets.add(rel)
+    return targets
+
+
 def _window_around(text: str, line: int, limit: int) -> str:
     """Slice ``text`` around ``line`` (1-based), keeping at most ``limit`` chars.
 
@@ -403,6 +445,27 @@ def verify(state: BugFixState) -> dict:
             "artifact_manifest": manifest,
         }
 
+    # #31 item 2: forbid a patch from editing the command that verifies it.
+    protected = _test_command_targets(test_cmd, repo)
+    touched = {Path(p).as_posix().replace("\\", "/") for p in (state.get("patch_files") or [])}
+    try:
+        touched.update(p.replace("\\", "/") for p in patch_target_paths(patch))
+    except ValueError:
+        pass
+    overlap = sorted(protected & touched)
+    if overlap:
+        return {
+            "verify_ok": False,
+            "verify_kind": "test_tampered",
+            "verify_output": (
+                "cannot prove fix: patch modifies verification target(s): "
+                + ", ".join(overlap)
+            ),
+            "attempts": attempts + 1,
+            "log": [f"verify: rejected self-modifying test script ({', '.join(overlap)})"],
+            "artifact_manifest": manifest,
+        }
+
     adapter_name = (state.get("adapter") or "shell").strip()
     try:
         test_adapter = get_test_adapter(adapter_name)
@@ -618,6 +681,10 @@ def verify(state: BugFixState) -> dict:
 def route_verify(state: BugFixState) -> str:
     if state.get("verify_ok"):
         return "review"
+    # #31 item 1: a non-discriminating test or a self-modifying patch cannot
+    # be fixed by another retry with the same test_cmd: stop early.
+    if state.get("verify_kind") in ("cannot_prove", "test_tampered"):
+        return "escalate"
     if state.get("attempts", 0) >= state.get("max_attempts", DEFAULT_MAX_ATTEMPTS):
         return "escalate"
     return "retry"
@@ -664,6 +731,7 @@ def finalize(state: BugFixState) -> dict:
     report = "\n".join(
         [
             f"# Bugfix report: {state.get('task_id', '?')}",
+            f"- llm provider: {state.get('llm_provider') or 'unknown'}",
             f"- category: {state.get('category', '?')} / {state.get('severity', '?')}",
             f"- attempts: {state.get('attempts', 0)}",
             f"- verify: {'ok' if state.get('verify_ok') else 'failed'}",
@@ -688,6 +756,7 @@ _VERIFY_KIND_LABELS = {
     "test_failed": "补丁后测试仍失败",
     "patch_failed": "补丁不可应用",
     "cannot_prove": "无法证明修复（测试不区分缺陷或缺少 test_cmd）",
+    "test_tampered": "补丁修改了验证命令的目标文件（自我验证，拒绝）",
     "environment": "验证环境异常（非产品缺陷）",
 }
 
@@ -695,8 +764,12 @@ _VERIFY_KIND_LABELS = {
 def escalate(state: BugFixState) -> dict:
     kind = state.get("verify_kind") or ""
     label = _VERIFY_KIND_LABELS.get(kind, "未知（旧线程无分类）")
+    allow_write = state.get("allow_write") is True
+    failure_kind = "verify-failed" if allow_write else "write-denied"
     report = (
         f"# Bugfix escalated: {state.get('task_id', '?')}\n"
+        f"- llm provider: {state.get('llm_provider') or 'unknown'}\n"
+        f"- allow_write: {str(allow_write).lower()} (failure: {failure_kind})\n"
         f"- attempts: {state.get('attempts', 0)}/{state.get('max_attempts', DEFAULT_MAX_ATTEMPTS)}\n"
         f"- verify kind: {label}" + (f" ({kind})" if kind else "") + "\n"
         f"- last verify output:\n```\n{state.get('verify_output', '')[-4000:]}\n```\n"
@@ -706,6 +779,7 @@ def escalate(state: BugFixState) -> dict:
     return {
         "status": "failed",
         "approved": False,
+        "failure_kind": failure_kind,
         "report": report,
         "artifacts": [artifact] if artifact else [],
         "log": ["escalate: retry budget exhausted"],

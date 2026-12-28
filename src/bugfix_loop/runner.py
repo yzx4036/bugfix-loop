@@ -672,7 +672,9 @@ def run_task(
 
         config = {"recursion_limit": _recursion_limit(state)}
         try:
-            graph = build_graph(llm or get_llm(), dag=spec.dag)
+            active_llm = llm or get_llm()
+            state["llm_provider"] = getattr(active_llm, "name", None) or type(active_llm).__name__
+            graph = build_graph(active_llm, dag=spec.dag)
             result = graph.invoke(state, config=config)
             if auto_approve and result.get("status") == "awaiting_approval":
                 result = graph.invoke({**result, "mode": "finalize"}, config=config)

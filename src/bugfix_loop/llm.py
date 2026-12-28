@@ -212,7 +212,14 @@ def get_llm() -> LLM:
     provider = (os.environ.get(names["provider"]) or "").strip().lower()
     api_key = (os.environ.get(names["api_key"]) or "").strip()
     if not provider:
-        provider = "openai-compatible" if api_key else "mock"
+        provider = "openai-compatible" if api_key else ""
+    if not provider:
+        # #31 item 4: never silently fall back to fixed mock responses.
+        raise ValueError(
+            "no LLM provider configured: set BUGFIX_LLM_PROVIDER "
+            "(e.g. opencode / openai-compatible) or explicitly "
+            "BUGFIX_LLM_PROVIDER=mock for offline fixtures"
+        )
     if provider == "mock":
         return MockLLM()
     if provider == "opencode":
