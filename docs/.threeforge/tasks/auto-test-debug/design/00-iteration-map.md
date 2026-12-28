@@ -125,25 +125,30 @@ Track D 文档:      #17（末轮）
 
 ### 8.2 剩余 backlog（按优先级）
 
-1. #30 验收实跑：两个不同项目使用不同 DAG（state 可查）、项目配置覆盖 DAG
-2. #22 微信开发者工具：automator 与 IDE 2.02 协议不兼容（已取证记录）；等更旧 IDE 或官方替代方案
-3. #30 P3 工具循环：上游 `tool_loop` 已就绪，可在 locate 接入 grep/read/probe
+1. #31 缺陷审计：verify 判别、禁止自改测试脚本、write-denied/verify-failed 终态、mock 静默降级
+2. #32 只读批量跑批：`batch --matrix` + `uloop-probe` adapter + FAIL 导出 task.json
+3. #22 微信开发者工具：automator 与 IDE 2.02 协议不兼容（已取证记录）；等更旧 IDE 或官方替代方案
 
-### 8.3 重排（iter-12 ~ iter-22）
+### 8.3 迭代合并（2026-12-28）
+
+**已完成（iter-12 ~ iter-22 合并收口）**
+
+| 合并段 | 涵盖原迭代 | 票 | 结论 |
+|--------|-----------|----|------|
+| 插件与上下文 | iter-12 | #25 #27 #29 | ✅ 插件实机验收、命中行居中证据、issue 关闭 |
+| 验收与订阅 | iter-14 / 16 / 17 | #10 #11 #13 #19 #21 | ✅ Playwright / Godot / hdc 真机 / Unity / e2e 全跑通；v0.3.4 订阅模型接入；原子提交 + 5 issue 关闭 |
+| 项目感知 loop agent | iter-15 / 18 / 19 / 20 / 22 | #30 | ✅ TaskSpec + per-task DAG + 共享黑板 + investigate 工具循环；rev31-rev38 最终 go；298→302 tests OK；issue 关闭 |
+| 证据污染修复 | （2026-12-22 追加） | #31 关联 | ✅ grep 跳过线程/依赖目录、证据只取源码；rev39-rev40；302 tests OK |
+| 上游升级 | （2026-12-21 追加） | — | ✅ loop-graph-core v0.3.5（`>=0.3.5,<0.4`），已推送 |
+| 微信（阻塞） | iter-13 / 21 | #22 | 🟡 automator 与 IDE 2.02 协议不兼容，log 探针可用 |
+
+**后续迭代（iter-23 ~ iter-25）**
 
 | 迭代 | 主题 | 票 | 出轮判据 |
 |------|------|----|----------|
-| ~~iter-12~~ | ~~插件与上下文~~ | ~~#27 #25 #29~~ | ✅ 完成（2026-12-21）：插件实机验收、#29 落地、issue 关闭 |
-| ~~iter-13~~ | ~~微信开发者工具~~ | ~~#22~~ | 🟡 阻塞已记录：automator 协议超时；log 探针可用（并入 iter-21） |
-| ~~iter-14~~ | ~~验收实跑与收口~~ | ~~#10 #11 #13 #19 #21~~ | ✅ 完成（2026-12-21）：全部真实环境跑通（Playwright / Godot / hdc 真机 / Unity / e2e） |
-| ~~iter-15~~ | ~~定位设计收口~~ | ~~#30~~ | ✅ P1/P2 设计定稿（2026-12-21，`30-task-spec-dag.md`） |
-| ~~iter-16~~ | ~~上游门控：订阅模型接入~~ | ~~同步 loop-graph-core v0.3.4 → 登录认证调订阅模型~~ | ✅ 完成（2026-12-21）：`OpenCodeServerLLM` 接线；`opencode-go/subq-savant-1.4-free` 真实调用成功 |
-| ~~iter-17~~ | ~~提交与关闭~~ | ~~#10 #11 #13 #19 #21~~ | ✅ 完成（2026-12-21）：原子提交 + 5 个 issue 关闭 |
-| ~~iter-18~~ | ~~#30 P1 实现~~ | ~~#30~~ | ✅ 完成（2026-12-21，c04374a）：`TaskSpec` + 默认 DAG 显式化 |
-| ~~iter-19~~ | ~~#30 P2 实现~~ | ~~#30~~ | ✅ 完成（2026-12-21，c04374a）：DAG 可配置 + 校验 + 共享黑板；rev33 go |
-| ~~iter-20~~ | ~~DAG 验收实跑~~ | ~~#30~~ | ✅ 完成（2026-12-21）：两项目不同 DAG（task vs 项目配置）实跑，7 项检查 PASS；rev34 adjust → rev35 go |
-| iter-21 | 微信自动化复开 | #22 | automator 兼容方案落地，或正式降级为 log 探针 |
-| ~~iter-22~~ | ~~工具循环接入（P3）~~ | ~~#30 P3~~ | ✅ 完成（2026-12-21）：`tool_agent.py`（grep/read_file/probe 工具循环 + investigate 阶段）；rev36 adjust → rev37 adjust → rev38 go；全量 296 tests OK |
+| iter-23 | 可信度审计与修复 | #31 | 自改测试脚本被拦；verify 前基线判别或明确 cannot_prove；write-denied/verify-failed 分离；mock 非显式不静默降级 |
+| iter-24 | 只读批量跑批 | #32 | `batch --matrix` PASS/FAIL/SKIP JSON + Markdown；`uloop-probe` 同步/异步探针；FAIL 导出 task.json 可被 run intake |
+| iter-25 | 微信自动化复开 | #22 | automator 兼容方案落地，或正式降级为 log 探针 |
 
-依赖：iter-20 全本地；iter-21 需要 IDE 或小游戏运行环境；iter-22 依赖上游。
+依赖：iter-23 / iter-24 全本地；iter-25 需要 IDE 或小游戏运行环境。
 
