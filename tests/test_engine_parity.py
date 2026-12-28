@@ -174,8 +174,11 @@ class EngineParityTests(unittest.TestCase):
         return json.loads(proc.stdout)
 
     def state_of(self, home: Path, thread_id: str) -> dict:
-        path = home / ".bugfix-loop" / "threads" / thread_id / "state.json"
-        return json.loads(path.read_text(encoding="utf-8"))
+        # Upstream v0.9 persists state.json in a versioned envelope; read via
+        # the runner so both v0 (flat) and v1 (envelope) layouts work.
+        from bugfix_loop.runner import load_state
+
+        return load_state(home, thread_id)
 
     def normalized(self, state: dict) -> dict:
         """Drop per-run fields and keep the CLI result contract.

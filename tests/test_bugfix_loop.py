@@ -1273,7 +1273,7 @@ class BugFixLoopTests(unittest.TestCase):
         thread_path = runner_mod.thread_dir(self.home, thread_id)
         backup = self.root / "state-backup.json"
         backup.write_text(
-            (thread_path / "state.json").read_text(encoding="utf-8"),
+            json.dumps(self.thread_state(thread_id), ensure_ascii=False),
             encoding="utf-8",
         )
         # Emulate run's initialisation window: lock held, state not yet written.
@@ -1419,9 +1419,10 @@ class BugFixLoopTests(unittest.TestCase):
                 lock_timeout = runner_mod._thread_lock_timeout()
                 self.assertTrue(math.isfinite(lock_timeout))
                 self.assertGreaterEqual(lock_timeout, 0)
-                llm_timeout = llm_mod.llm_timeout()
-                self.assertTrue(math.isfinite(llm_timeout))
-                self.assertGreaterEqual(llm_timeout, 0)
+                # upstream v0.9 rejects non-finite timeouts loudly (LLMConfigError
+                # is a ValueError); no silent fallback to a finite default.
+                with self.assertRaises(ValueError):
+                    llm_mod.llm_timeout()
 
     def test_non_finite_explicit_lock_timeout_still_expires(self):
         thread_id = "finite-lock"
