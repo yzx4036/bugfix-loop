@@ -147,7 +147,7 @@ Track D 文档:      #17（末轮）
 | 迭代 | 主题 | 票 | 出轮判据 |
 |------|------|----|----------|
 | ~~iter-23~~ | ~~可信度审计与修复~~ | ~~#31（1-4）~~ | ✅ 完成（2026-12-28）：自改验证脚本拦截（test_tampered）、cannot_prove 早停、write-denied/verify-failed 分离、mock 非显式不静默降级；rev41→rev43 go；311 tests OK |
-| iter-24 | 只读批量跑批 | #32 | `batch --matrix` PASS/FAIL/SKIP JSON + Markdown；`uloop-probe` 同步/异步探针；FAIL 导出 task.json 可被 run intake |
+| ~~iter-24~~ | ~~只读批量跑批~~ | ~~#32~~ | ✅ 完成（2026-12-28）：`batch --matrix` + `batch-export` + `uloop-probe` adapter；rev44 no-go → rev45 adjust → rev46 go；326 tests OK |
 | iter-25 | 微信自动化复开 | #22 | automator 兼容方案落地，或正式降级为 log 探针 |
 
 依赖：iter-23 / iter-24 全本地；iter-25 需要 IDE 或小游戏运行环境。
