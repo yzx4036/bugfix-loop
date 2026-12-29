@@ -1,0 +1,23 @@
+{
+  "batch_id": "offline-matrix",
+  "repo": ".",
+  "entries": [
+    {
+      "id": "shell-pass",
+      "cmd": "echo batch-ok",
+      "bug": "placeholder",
+      "logs": ""
+    },
+    {
+      "id": "shell-fail",
+      "cmd": "echo probe-fail && exit 3",
+      "bug": "offline failing probe",
+      "logs": "probe-fail"
+    },
+    {
+      "id": "explicit-skip",
+      "cmd": "echo never",
+      "skip_if": true
+    }
+  ]
+}
