@@ -39,7 +39,10 @@ _ADAPTERS: dict[str, TestAdapter] = {}
 
 #: Adapters whose module registers itself on import (keeps optional
 #: dependencies out of the core import path).
-_LAZY_TEST_ADAPTER_MODULES = {"wechat-devtools": "bugfix_loop.wechat"}
+_LAZY_TEST_ADAPTER_MODULES = {
+    "wechat-devtools": "bugfix_loop.wechat",
+    "uloop-probe": "bugfix_loop.uloop_probe",
+}
 
 
 def register_test_adapter(name: str, adapter: TestAdapter) -> None:

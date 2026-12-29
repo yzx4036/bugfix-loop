@@ -10,9 +10,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__, runtime
+from .batch import BatchMatrix, export_task, run_batch
 from .runner import apply as apply_thread
 from .runner import inspect as inspect_thread
 from .runner import resume as resume_thread
@@ -84,6 +86,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--revert", action="store_true", help="restore the repo from the backup manifest"
     )
 
+    batch = sub.add_parser("batch", help="run a read-only PASS/FAIL/SKIP matrix")
+    batch.add_argument("--matrix", required=True, metavar="FILE", help="batch matrix JSON")
+    batch.add_argument("--out", metavar="DIR", help="output directory (default: system temp/bugfix-batches/<batch_id>; must be outside the target repo)")
+
+    batch_export = sub.add_parser(
+        "batch-export", help="export one batch entry as a bugfix-loop run task.json"
+    )
+    batch_export.add_argument("--result", required=True, metavar="FILE", help="matrix.json")
+    batch_export.add_argument("--entry", required=True, help="entry id")
+    batch_export.add_argument("--out", required=True, metavar="FILE", help="task.json path")
+
     sub.add_parser("engine", help="print the active graph engine")
 
     return parser
@@ -92,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    exit_code = 0
     try:
         if args.command == "run":
             if args.max_attempts is not None and args.max_attempts < 1:
@@ -122,6 +136,20 @@ def main(argv=None) -> int:
                 revert=args.revert,
             )
             _emit(result)
+        elif args.command == "batch":
+            matrix = BatchMatrix.from_file(args.matrix)
+            out = (
+                Path(args.out)
+                if args.out
+                else Path(tempfile.gettempdir()) / "bugfix-batches" / matrix.batch_id
+            )
+            result = run_batch(matrix, out_dir=out)
+            _emit(result)
+            exit_code = result["exit_code"]
+        elif args.command == "batch-export":
+            data = json.loads(Path(args.result).read_text(encoding="utf-8"))
+            task = export_task(data, args.entry, out_path=args.out)
+            _emit({"task": str(Path(args.out)), "task_id": task["task_id"]})
         elif args.command == "engine":
             _emit({"engine": runtime.resolve_engine()})
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
@@ -130,4 +158,4 @@ def main(argv=None) -> int:
     except Exception as exc:  # noqa: BLE001 - never leak a traceback to the CLI contract
         print(f"bugfix-loop: error: {exc}", file=sys.stderr)
         return 1
-    return 0
+    return exit_code
