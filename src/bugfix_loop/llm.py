@@ -188,10 +188,36 @@ def _service_auth(registration: dict | None = None) -> str:
     return f"Basic {token}"
 
 
+#: Aliases for the subscription free model (the model id expected by the
+#: local OpenCode server is ``provider/model``).
+MODEL_ALIASES = {
+    "subq": "opencode-go/subq-savant-1.4-free",
+    "subq-savant": "opencode-go/subq-savant-1.4-free",
+    "subq-savant-1.4-free": "opencode-go/subq-savant-1.4-free",
+}
+
+#: Explicit values that mean "do not send a model field; use the server default".
+DEFAULT_MODEL_MARKERS = frozenset({"default", "auto", "server-default"})
+
+
 def _opencode_model() -> str:
-    """``provider/model`` from the bugfix env or OpenCode's own config."""
+    """``provider/model`` from the bugfix env or OpenCode's own config.
+
+    An alias (e.g. ``subq``) is expanded; ``default`` / ``auto`` leaves the
+    model out of the request so the local server chooses its own configured
+    model (#31 item 5). An empty override keeps the historical config fallback.
+    """
     override = (os.environ.get(f"{ENV_PREFIX}_MODEL") or "").strip()
+    if override.lower() in DEFAULT_MODEL_MARKERS:
+        return ""
+    if override in MODEL_ALIASES:
+        return MODEL_ALIASES[override]
     if override:
+        if override.count("/") != 1 or any(not part.strip() for part in override.split("/")):
+            raise ValueError(
+                f"BUGFIX_LLM_MODEL must be 'provider/model', an alias "
+                f"({', '.join(sorted(MODEL_ALIASES))}), or 'default': got {override!r}"
+            )
         return override
     try:
         from .opencode_config import find_config, load_json_file
@@ -199,6 +225,22 @@ def _opencode_model() -> str:
         return str(load_json_file(find_config()).get("model") or "")
     except ValueError:
         return ""
+
+
+def opencode_model_hint(message: str) -> str:
+    """Append actionable guidance to an opencode-server model error (#31 item 5)."""
+    text = str(message or "")
+    if "ModelNotFoundError" not in text and "404" not in text:
+        return text
+    if "opencode-server" not in text and "opencode" not in text.lower():
+        return text
+    return (
+        text
+        + "\nHint: the running opencode server's model catalog may be stale. "
+        "Retry, run `opencode service restart` and confirm the id with "
+        "`opencode api get /api/model`, or set BUGFIX_LLM_MODEL=default "
+        "so the server chooses its own configured model."
+    )
 
 
 def get_llm() -> LLM:

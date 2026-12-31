@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 from . import __version__, runtime
+from .llm import opencode_model_hint
 from .batch import BatchMatrix, export_task, run_batch
 from .runner import apply as apply_thread
 from .runner import inspect as inspect_thread
@@ -153,9 +154,9 @@ def main(argv=None) -> int:
         elif args.command == "engine":
             _emit({"engine": runtime.resolve_engine()})
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
-        print(f"bugfix-loop: error: {exc}", file=sys.stderr)
+        print(f"bugfix-loop: error: {opencode_model_hint(str(exc))}", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001 - never leak a traceback to the CLI contract
-        print(f"bugfix-loop: error: {exc}", file=sys.stderr)
+        print(f"bugfix-loop: error: {opencode_model_hint(str(exc))}", file=sys.stderr)
         return 1
     return exit_code

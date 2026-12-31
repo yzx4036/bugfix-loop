@@ -122,6 +122,7 @@ class BugFixState(TypedDict, total=False):
     locate_evidence: list[dict]    # {file, lines, snippet} read by locate, used by fix
     hypothesis: str
     repro: str                     # reproduction snippet / steps
+    repro_experiment: dict         # optional executable A/B/C discrimination matrix
 
     # --- fix ---
     patch: str                     # unified diff or full-file replacement

@@ -311,11 +311,62 @@ def locate(state: BugFixState) -> dict:
     }
 
 
+_FENCE_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.S | re.I)
+
+
+def _extract_experiment(text: str, repo: str = ".") -> dict | None:
+    """Parse an optional structured A/B/C discriminating experiment from repro.
+
+    Accepts a fenced JSON block anywhere in the reply (prose and repro code
+    may surround it) or a whole-text JSON object.  A discriminating experiment
+    needs baseline + treatment commands and a non-empty expected outcome.
+    """
+    raw = str(text or "")
+    candidates = [match.group(1).strip() for match in _FENCE_BLOCK_RE.finditer(raw)]
+    candidates.append(raw.strip())
+    data = None
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("experiment"), dict):
+            data = parsed
+            break
+    if data is None:
+        return None
+    experiment = data["experiment"]
+    commands = {
+        key: experiment.get(key)
+        for key in ("baseline_cmd", "treatment_cmd", "control_cmd")
+        if isinstance(experiment.get(key), str) and experiment[key].strip()
+    }
+    expected = str(experiment.get("expected") or "").strip()
+    if "baseline_cmd" not in commands or "treatment_cmd" not in commands or not expected:
+        return None
+    return {
+        "commands": commands,
+        "expected": expected,
+        "matrix": {
+            "batch_id": "repro-discrimination",
+            "repo": repo or ".",
+            "entries": [
+                {"id": key.replace("_cmd", ""), "cmd": cmd, "skip_if": False}
+                for key, cmd in commands.items()
+            ],
+        },
+    }
+
+
 def repro(state: BugFixState) -> dict:
     llm: LLM = state["_llm"]  # type: ignore[typeddict-item]
     system = (
         "[repro] You write minimal reproductions for bugs. "
-        "Reply with a short fenced code block or steps that reproduce the defect."
+        "Reply with a short fenced code block or steps that reproduce the defect. "
+        "If the root cause may be test/automation rather than product code, "
+        "also include a JSON object with an 'experiment' key giving "
+        "baseline_cmd / treatment_cmd / control_cmd and expected outcomes "
+        "so the conclusion can be verified by an executable A/B/C comparison."
     )
     user = (
         f"Bug: {state.get('bug')}\nHypothesis: {state.get('hypothesis', '')}\n"
@@ -323,11 +374,29 @@ def repro(state: BugFixState) -> dict:
     )
     text = llm.complete(system, user)
     artifact = _write_artifact(state, f"repro-{state.get('attempts', 0)}.md", text)
-    return {
+    experiment = _extract_experiment(text, str(state.get("repo") or "."))
+    matrix_path = None
+    if experiment is not None:
+        matrix_path = _write_artifact(
+            state,
+            f"discrimination-matrix-{state.get('attempts', 0)}.json",
+            json.dumps(experiment["matrix"], ensure_ascii=False, indent=2) + "\n",
+        )
+    out = {
         "repro": text,
         "artifacts": [artifact] if artifact else [],
-        "log": ["repro: reproduction drafted"],
+        "log": [
+            "repro: reproduction drafted"
+            + (" + discriminating experiment" if experiment else "")
+        ],
     }
+    if experiment is not None:
+        out["repro_experiment"] = {
+            "commands": experiment["commands"],
+            "expected": experiment["expected"],
+            "matrix_path": matrix_path,
+        }
+    return out
 
 
 def fix(state: BugFixState) -> dict:
@@ -766,6 +835,14 @@ def escalate(state: BugFixState) -> dict:
     label = _VERIFY_KIND_LABELS.get(kind, "未知（旧线程无分类）")
     allow_write = state.get("allow_write") is True
     failure_kind = "verify-failed" if allow_write else "write-denied"
+    experiment = state.get("repro_experiment") or {}
+    experiment_line = ""
+    if experiment.get("matrix_path"):
+        experiment_line = (
+            f"\n- discriminating experiment: "
+            f"`bugfix-loop batch --matrix {experiment['matrix_path']}`\n"
+            f"- expected: {experiment.get('expected', '')}\n"
+        )
     report = (
         f"# Bugfix escalated: {state.get('task_id', '?')}\n"
         f"- llm provider: {state.get('llm_provider') or 'unknown'}\n"
@@ -774,6 +851,7 @@ def escalate(state: BugFixState) -> dict:
         f"- verify kind: {label}" + (f" ({kind})" if kind else "") + "\n"
         f"- last verify output:\n```\n{state.get('verify_output', '')[-4000:]}\n```\n"
         f"- review notes: {state.get('review_notes', '')}\n"
+        f"{experiment_line}"
     )
     artifact = _write_artifact(state, "escalation.md", report)
     return {
