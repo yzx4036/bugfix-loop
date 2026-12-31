@@ -121,7 +121,7 @@ Track D 文档:      #17（末轮）
 | #30 | ✅ 完成 | 定位与可行性（per-task DAG + 自主 loop agent）；P1-P3 落地（`task.py`、`tool_agent.py`），P4 边界固化，设计见 `30-task-spec-dag.md` |
 | #26 | ✅ 已实现 | 环境失败分类、补丁目标预检、escalation 分类；项目侧 `.bugfixignore` 实测 8s 复制 + 97 passed |
 
-另：loop-graph-core 已锚定 **v0.9.0**（`>=0.9.0,<0.10`，2026-12-28 升级），#3/#4 迁移完成并已推送。v0.9.0 带来 state.json 版本化信封（v1 envelope）与非有限 timeout 严格报错；测试已通过 `runner.load_state` 与 `assertRaises(ValueError)` 适配。
+另：loop-graph-core 已锚定 **v0.10.0**（`>=0.10.0,<0.11`，2026-12-31 升级），#3/#4 迁移完成并已推送。v0.9.0 引入 state.json 版本化信封与非有限 timeout 严格报错；v0.10.0 新增通用声明式插件系统（核心 graph/store/llm/subscription/tool_loop 无破坏性变更），本仓全量兼容无需代码修改。
 
 ### 8.2 剩余 backlog（按优先级）
 
@@ -146,7 +146,7 @@ Track D 文档:      #17（末轮）
 
 | 迭代 | 主题 | 票 | 出轮判据 |
 |------|------|----|----------|
-| ~~iter-23~~ | ~~可信度审计与修复~~ | ~~#31（1-4）~~ | ✅ 完成（2026-12-28）：自改验证脚本拦截（test_tampered）、cannot_prove 早停、write-denied/verify-failed 分离、mock 非显式不静默降级；rev41→rev43 go；311 tests OK |
+| ~~iter-23~~ | ~~可信度审计与修复~~ | ~~#31~~ | ✅ 完成（2026-12-28/29）：自改拦截/早停/write-denied/mock 显式（rev41→43 go）+ 模型名诊断与 repro 判别实验（rev47→48 go）；334 tests OK |
 | ~~iter-24~~ | ~~只读批量跑批~~ | ~~#32~~ | ✅ 完成（2026-12-28）：`batch --matrix` + `batch-export` + `uloop-probe` adapter；rev44 no-go → rev45 adjust → rev46 go；326 tests OK |
 | iter-25 | 微信自动化复开 | #22 | automator 兼容方案落地，或正式降级为 log 探针 |
 
